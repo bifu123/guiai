@@ -542,8 +542,8 @@ class BaiduTextAnchorService:
 # 全局 OCR 实例配置
 # 以后更换 OCR 模型时，只需要在这里修改实例化的类即可
 # ==========================================
-# ocr = BaiduTextAnchorService()
-ocr = OllamaDetector()
+ocr = BaiduTextAnchorService()
+# ocr = OllamaDetector()
 
 # --- 完整测试入口 ---
 if __name__ == "__main__":

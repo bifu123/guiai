@@ -1,7 +1,9 @@
 import os
 import yaml
 import json
+import re
 from gui_vl import vlm
+
 
 class SkillManager:
     def __init__(self, skills_dir="./skills"):
@@ -21,17 +23,17 @@ class SkillManager:
                     try:
                         with open(skill_file, 'r', encoding='utf-8') as f:
                             content = f.read()
-                        
+
                         # Parse YAML frontmatter
                         if content.startswith('---'):
                             parts = content.split('---', 2)
                             if len(parts) >= 3:
                                 frontmatter = yaml.safe_load(parts[1])
                                 markdown_content = parts[2].strip()
-                                
+
                                 name = frontmatter.get('name')
                                 description = frontmatter.get('description')
-                                
+
                                 if name and name == folder_name:
                                     skills[name] = {
                                         "name": name,
@@ -44,14 +46,34 @@ class SkillManager:
                         print(f"[Error] Failed to load skill {skill_file}: {e}")
         return skills
 
+    def _rule_based_select(self, intent):
+        """在模型选择前做轻量关键词兜底，避免关键系统技能被漏选。"""
+        text = (intent or "").lower()
+
+        android_keywords = [
+            "android", "手机", "屏幕", "解锁", "唤醒", "亮屏",
+            "home", "back", "recents", "电源", "通知栏",
+            "音量", "短信", "电话", "拨号"
+        ]
+        if any(k in text for k in android_keywords) and "android_system" in self.skills:
+            return "android_system"
+
+        return None
+
     def select_skill(self, intent):
         if not self.skills:
             return None
 
+        # 先尝试规则兜底，命中后直接返回
+        rule_selected = self._rule_based_select(intent)
+        if rule_selected:
+            print(f"[SkillManager] Selected skill by rule: {rule_selected}")
+            return self.skills[rule_selected]["content"]
+
         skill_descriptions = []
         for name, skill in self.skills.items():
             skill_descriptions.append(f"- {name}: {skill['description']}")
-        
+
         skills_list_str = "\n".join(skill_descriptions)
 
         prompt = f"""
@@ -74,26 +96,33 @@ class SkillManager:
     "selected_skill": "none"
 }}
 """
+
+        response_text = None
+
+        # 优先使用文本 LLM 做技能匹配，避免视觉模型对占位图的尺寸限制问题
         try:
-            # We use the text-only capability of the VLM or just pass a dummy image if required by the API.
-            # Assuming vlm can handle text-only if image is empty or we pass a 1x1 pixel.
-            # Let's check how vlm is implemented. It usually requires an image.
-            # For simplicity, we can just use the same function with a dummy image or if it supports text only.
-            # Wait, we can just use a text LLM for this, but to avoid adding new dependencies, 
-            # let's see if we can use vlm with a blank image.
-            # Actually, let's just use the text model if available, or pass a dummy base64 image.
-            dummy_image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
-            response_text = vlm(prompt, dummy_image)
-            
-            # Parse JSON
-            import re
+            from gui_llm import llm
+            response = llm.invoke(prompt)
+            response_text = response.content if hasattr(response, "content") else str(response)
+        except Exception as e:
+            print(f"[SkillManager] Text LLM unavailable, fallback to VLM: {e}")
+
+        # 文本 LLM 不可用时，回退到视觉模型默认分支（不传 1x1 占位图）
+        if not response_text:
+            try:
+                response_text = vlm(prompt)
+            except Exception as e:
+                print(f"[SkillManager] Error selecting skill: {e}")
+                return None
+
+        try:
             if "```json" in response_text:
                 json_str = response_text.split("```json")[1].split("```")[0].strip()
             elif "```" in response_text:
                 json_str = response_text.split("```")[1].split("```")[0].strip()
             else:
                 json_str = response_text.strip()
-                
+
             match = re.search(r'\{.*\}', json_str, re.DOTALL)
             if match:
                 result = json.loads(match.group())
@@ -101,11 +130,12 @@ class SkillManager:
                 if selected and selected in self.skills:
                     print(f"[SkillManager] Selected skill: {selected}")
                     return self.skills[selected]["content"]
-            
+
             print("[SkillManager] No specific skill selected.")
             return None
         except Exception as e:
-            print(f"[SkillManager] Error selecting skill: {e}")
+            print(f"[SkillManager] Error parsing selected skill: {e}")
             return None
+
 
 skill_manager = SkillManager()
