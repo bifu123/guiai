@@ -327,10 +327,21 @@ def execute_manual_flow(
                 
             print(f"✅ 成功: {description}")
             last_screenshot = res.get("screenshot")
-            
+
+            # 支持步骤级等待时间：优先 step["time_sleep"]，否则回退函数参数 time_sleep
+            step_sleep_raw = step.get("time_sleep", time_sleep)
+            try:
+                step_sleep = float(step_sleep_raw)
+                if step_sleep < 0:
+                    print(f"⚠️ 第 {i+1} 步 time_sleep 为负数({step_sleep_raw})，回退为默认 {time_sleep} 秒")
+                    step_sleep = float(time_sleep)
+            except Exception:
+                print(f"⚠️ 第 {i+1} 步 time_sleep 非法({step_sleep_raw})，回退为默认 {time_sleep} 秒")
+                step_sleep = float(time_sleep)
+
             if i < len(flow_list) - 1:
-                print(f"等待 {time_sleep} 秒...")
-                time.sleep(time_sleep)
+                print(f"等待 {step_sleep} 秒...")
+                time.sleep(step_sleep)
             
         print("========== Android 手动流程执行完毕 ==========\n")
         
