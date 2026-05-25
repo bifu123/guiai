@@ -43,6 +43,47 @@ class AgentRequest(BaseModel):
     show_img: bool = True
     history: Union[List[Dict], str] = None
 
+
+def normalize_history(history):
+    """
+    归一化 history，兼容 list/dict 以及被字符串化后的 JSON/Python 字面量。
+    """
+    if history is None:
+        return None
+
+    if isinstance(history, (list, dict)):
+        return history
+
+    if isinstance(history, str):
+        text = history.strip()
+        if not text:
+            return text
+
+        # 第 1 轮：标准 JSON
+        try:
+            parsed = json.loads(text)
+            # 处理双重编码字符串（例如 "\"[{...}]\""）
+            if isinstance(parsed, str):
+                try:
+                    parsed2 = json.loads(parsed)
+                    return parsed2
+                except Exception:
+                    return parsed
+            return parsed
+        except Exception:
+            pass
+
+        # 第 2 轮：Python 字面量（例如 "[{'a': 1}]")
+        try:
+            import ast
+            parsed = ast.literal_eval(text)
+            return parsed
+        except Exception:
+            pass
+
+    # 兜底：保持原值，避免抛错影响主流程
+    return history
+
 @app.post("/api/execute_manual_flow")
 def api_execute_manual_flow(req: ManualFlowRequest):
     """
@@ -64,7 +105,10 @@ def api_run_for_agent(req: AgentRequest):
     """
     执行 GUI Agent 任务，根据自然语言意图自动操作桌面。
     """
-    print(type(req), req)
+    normalized_history = normalize_history(req.history)
+    history_type = type(normalized_history).__name__
+    history_items = len(normalized_history) if isinstance(normalized_history, list) else "-"
+    print(f"AgentRequest: user_id={req.user_id}, device_type={req.device_type}, history_type={history_type}, history_items={history_items}")
 
     # 智能路由逻辑
     target_url = req.gui_client_url
@@ -84,7 +128,7 @@ def api_run_for_agent(req: AgentRequest):
             max_attempts=req.max_attempts,
             gui_client_url=target_url,
             show_img=req.show_img,
-            history=req.history,
+            history=normalized_history,
             device_type=req.device_type
         )
         return result

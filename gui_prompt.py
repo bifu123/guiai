@@ -1,5 +1,44 @@
 import json
 
+
+def _normalize_history_for_prompt(history):
+    """
+    在构造 Prompt 前做一次 history 归一化，避免重复序列化导致的转义噪音。
+    """
+    if history is None:
+        return None
+
+    if isinstance(history, (list, dict)):
+        return history
+
+    if isinstance(history, str):
+        text = history.strip()
+        if not text:
+            return text
+
+        # 第 1 轮：标准 JSON
+        try:
+            parsed = json.loads(text)
+            # 处理双重编码字符串
+            if isinstance(parsed, str):
+                try:
+                    return json.loads(parsed)
+                except Exception:
+                    return parsed
+            return parsed
+        except Exception:
+            pass
+
+        # 第 2 轮：兼容 Python 字面量字符串
+        try:
+            import ast
+            return ast.literal_eval(text)
+        except Exception:
+            return history
+
+    return history
+
+
 def get_system_prompt(total_intent, history, agent_history, current_ui_description="", skill_context="", device_type="pc"):
     """
     根据设备类型动态生成 ReAct 循环的 System Prompt
@@ -11,19 +50,22 @@ def get_system_prompt(total_intent, history, agent_history, current_ui_descripti
         agent_history_str = "无"
 
     chat_history_section = ""
-    if history is not None:
-        if isinstance(history, (dict, list)):
-            chat_history_str = json.dumps(history, ensure_ascii=False, indent=4)
-        elif isinstance(history, str):
-            chat_history_str = history
+    normalized_history = _normalize_history_for_prompt(history)
+    if normalized_history is not None:
+        if isinstance(normalized_history, (dict, list)):
+            chat_history_str = json.dumps(normalized_history, ensure_ascii=False, indent=4)
+        elif isinstance(normalized_history, str):
+            chat_history_str = normalized_history
         else:
-            chat_history_str = str(history)
-            
+            chat_history_str = str(normalized_history)
+
         chat_history_section = f"\n【对话历史上下文】:\n{chat_history_str}\n"
 
     skill_section = ""
     if skill_context:
         skill_section = f"\n【专属技能指导】:\n{skill_context}\n"
+
+    print(f'[DEBUG] gui_prompt.py: 68: \n{agent_history_str}')
 
     # 1. 基础通用部分
     base_prompt = f"""
