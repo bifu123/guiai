@@ -1,4 +1,5 @@
 import json
+import os
 
 
 def _normalize_history_for_prompt(history):
@@ -67,6 +68,12 @@ def get_system_prompt(total_intent, history, agent_history, current_ui_descripti
 
     print(f'[DEBUG] gui_prompt.py: 68: \n{agent_history_str}')
 
+    # 读取滚动估算参数（用于提示模型做次数估算，不影响客户端底层执行）
+    try:
+        scroll_estimated_pixels_per_100_units = int(os.getenv("SCROLL_ESTIMATED_PIXELS_PER_100_UNITS", "80"))
+    except Exception:
+        scroll_estimated_pixels_per_100_units = 80
+
     # 1. 基础通用部分
     base_prompt = f"""
 你是一个能够操作 {device_type.upper()} GUI 的智能助手。你需要通过观察屏幕截图，思考当前状态，并决定下一步动作。
@@ -91,7 +98,8 @@ def get_system_prompt(total_intent, history, agent_history, current_ui_descripti
         action_rules = """
 5. 【重要回退机制】：当发现目标难以定位（如历史记录中提示“未找到目标”），或者点击操作验证失败时，优先考虑使用 `hotkey` 快捷键来达成目的（例如使用 `win+d` 回到桌面，`alt+f4` 关闭窗口，`win+e` 打开资源管理器等）。
 6. 【滚动策略】：如果判断目标在当前屏幕之外需要滚动，请注意：
-   - 距离控制：请根据画面情况自行决定 scroll_dist 的大小。如果目标可能就在附近，请使用较小的值避免错过；如果需要大范围寻找，使用较大的值；明确找底/顶时使用 10000。
+   - 距离控制：`scroll_dist` 表示滚轮步数（wheel units），不是像素。你必须在 Thought 中明确计算并输出你想要的 `scroll_dist` 值，不要总是使用默认值 500。
+   - 估算参考：当前环境经验值约为“每 100 units ≈ {scroll_estimated_pixels_per_100_units} 像素”。例如，如果你想向下滚动大约 800 像素，你应该计算：800 / {scroll_estimated_pixels_per_100_units} * 100 = 1000，那么 `scroll_dist` 就填 1000。
    - 坐标控制：滚动坐标 (norm_x, norm_y) 必须指向目标滚动区域的内部（如全屏滚动直接用 500, 500），绝对不要指向滚动条本身。
 
 【动作类型 (action)】:
@@ -141,7 +149,7 @@ Action JSON 格式示例：
     "text": "输入文字或组合键（根据 action 类型填写，否则留空）",
     "key": "单键名称（仅当 action 为 key_press 时填写，否则留空）",
     "scroll_dir": "滚动方向（仅当 action 为 scroll 时填写，可选: down, up, left, right。默认 down）",
-    "scroll_dist": 整数（仅当 action 为 scroll 时填写，表示滚动的相对距离/像素。请根据你需要滚动的幅度自行决定数值，例如微调填较小值，大范围翻页填较大值，直接到底/顶填 10000。默认 500）,
+    "scroll_dist": 整数（仅当 action 为 scroll 时填写，表示滚轮步数 wheel units。你必须根据估算像素自行计算该值，例如 200, 800, 1500 等，不要总是填 500）,
     "norm_x": 整数（0-1000，如果能从截图中直接确定目标中心点坐标则填写，否则填 -1）,
     "norm_y": 整数（0-1000，如果能从截图中直接确定目标中心点坐标则填写，否则填 -1）
 }

@@ -261,9 +261,14 @@ curl -X POST http://192.168.66.42:8000/execute \
 ```
 
 #### 5. 滚轮操作 (Scroll)
-用于查看长页面。coords 通常指定滚动发生的中心位置。
+用于查看长页面。`coords` 通常指定滚动发生区域的中心位置（如全屏可用 `[960, 540]`）。
 
-**基础向下滚动示例 (兼容旧版)：**
+**语义说明（重要）：**
+- `scroll_dist` 表示滚轮步数（wheel units），不是像素。
+- 建议通过多次滚动逐步接近目标，而不是依赖单次极大值。
+- 服务端 Prompt 可参考 `.env` 中 `SCROLL_ESTIMATED_PIXELS_PER_100_UNITS` 做“每次大约滚动多少像素”的估算（仅经验值，实际与应用有关）。
+
+**基础向下滚动示例（兼容旧版，使用 text 指定方向）：**
 ```bash
 curl -X POST http://192.168.66.42:8000/execute \
      -H "Content-Type: application/json" \
@@ -275,7 +280,7 @@ curl -X POST http://192.168.66.42:8000/execute \
          }'
 ```
 
-**高级滚动示例 (支持方向和距离)：**
+**高级滚动示例（使用 scroll_dir + scroll_dist）：**
 ```bash
 curl -X POST http://192.168.66.42:8000/execute \
      -H "Content-Type: application/json" \
@@ -288,7 +293,7 @@ curl -X POST http://192.168.66.42:8000/execute \
          }'
 ```
 
-**直接滚动到底部示例：**
+**长距离下滚：推荐分多次执行（示例为连续 3 次）：**
 ```bash
 curl -X POST http://192.168.66.42:8000/execute \
      -H "Content-Type: application/json" \
@@ -299,8 +304,28 @@ curl -X POST http://192.168.66.42:8000/execute \
            "scroll_dist": 800,
            "session_id": "415135222"
          }'
+
+curl -X POST http://192.168.66.42:8000/execute \
+     -H "Content-Type: application/json" \
+     -d '{
+           "action": "scroll",
+           "coords": [960, 540],
+           "scroll_dir": "down",
+           "scroll_dist": 800,
+           "session_id": "415135222"
+         }'
+
+curl -X POST http://192.168.66.42:8000/execute \
+     -H "Content-Type: application/json" \
+     -d '{
+           "action": "scroll",
+           "coords": [960, 540],
+           "scroll_dir": "down",
+           "scroll_dist": 800,
+           "session_id": "415135222"
+         }'
 ```
-*(注：`scroll_dir` 支持 "down", "up", "left", "right"；`scroll_dist` 默认 500，填极大值如 10000 可实现直接到底/顶)*
+*(注：`scroll_dir` 支持 `"down"`, `"up"`, `"left"`, `"right"`；`scroll_dist` 默认 500。)*
 
 ---
 

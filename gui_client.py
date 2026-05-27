@@ -181,7 +181,11 @@ def execute_action(req: ActionRequest):
             # 2. 确定距离：优先用 scroll_dist，否则默认 500
             distance = req.scroll_dist if req.scroll_dist is not None else 500
             
-            # 3. 执行滚动
+            # 3. 将鼠标移动到目标区域，确保滚动事件投递到正确对象
+            pyautogui.moveTo(x, y)
+            time.sleep(0.1) # 稍微等待一下，让系统焦点响应
+            
+            # 4. 执行滚动
             if direction in ["down", "up"]:
                 clicks = -distance if direction == "down" else distance
                 pyautogui.scroll(clicks, x=x, y=y)
