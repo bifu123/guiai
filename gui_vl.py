@@ -137,7 +137,8 @@ def ollama_qwen3_vl(text, image_base64=None):
                 raise e
 
 # 统一的视觉模型接口
-vlm = ollama_qwen3_vl
+# vlm = ollama_qwen3_vl
+vlm = glm_4_6v_flash
 
 if __name__ == "__main__":
     print("正在测试 ollama_qwen3_vl...")

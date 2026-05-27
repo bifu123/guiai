@@ -270,7 +270,8 @@ curl -X POST http://192.168.66.42:8000/execute \
      -d '{
            "action": "scroll",
            "coords": [960, 540],
-           "text": "down"
+           "text": "down",
+           "session_id": "415135222"
          }'
 ```
 
@@ -282,7 +283,8 @@ curl -X POST http://192.168.66.42:8000/execute \
            "action": "scroll",
            "coords": [960, 540],
            "scroll_dir": "right",
-           "scroll_dist": 800
+           "scroll_dist": 800,
+           "session_id": "415135222"
          }'
 ```
 
@@ -294,7 +296,8 @@ curl -X POST http://192.168.66.42:8000/execute \
            "action": "scroll",
            "coords": [960, 540],
            "scroll_dir": "down",
-           "scroll_dist": 10000
+           "scroll_dist": 800,
+           "session_id": "415135222"
          }'
 ```
 *(注：`scroll_dir` 支持 "down", "up", "left", "right"；`scroll_dist` 默认 500，填极大值如 10000 可实现直接到底/顶)*
