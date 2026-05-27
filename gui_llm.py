@@ -16,3 +16,7 @@ llm = ChatOpenAI(
     api_key=api_key,
     base_url=base_url
 )
+
+if __name__ == "__main__":
+    response = llm.invoke("1+2=？").content
+    print(response)
