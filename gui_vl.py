@@ -37,7 +37,7 @@ def glm_4_6v_flash(text, image_base64=None):
     for attempt in range(max_retries):
         try:
             response = client.chat.completions.create(
-                model="glm-4.6v-flash",
+                model="glm-4.6v-flash", # GLM-5V-Turbo | glm-4.6v-flash
                 messages=messages,
                 max_tokens=1000,
                 temperature=0.01  
