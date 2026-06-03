@@ -486,7 +486,7 @@ def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5
                 "action": "screenshot",
                 "coords": [0, 0],
                 "session_id": session_id
-            }, timeout=5)
+            }, timeout=10)
             if check_res.status_code == 429:
                 print("服务端返回 429: 当前有其他任务正在执行，放弃本次任务")
                 return {"status": "failed", "reason": "当前有其他任务正在执行，请稍后再试"}
