@@ -9,8 +9,28 @@ load_dotenv()
 
 
 def encode_image(image_path):
-    with open(image_path, "rb") as image_file:
-        return base64.b64encode(image_file.read()).decode('utf-8')
+    from io import BytesIO
+    from PIL import Image
+
+    with Image.open(image_path) as img:
+        # 如果图片有透明通道(RGBA)，转为 RGB，避免 JPEG 编码失败
+        if img.mode in ('RGBA', 'LA', 'P'):
+            # 对于调色板模式，先转为 RGBA
+            if img.mode == 'P':
+                img = img.convert('RGBA')
+            # 创建白色背景合成（处理透明区域）
+            background = Image.new('RGB', img.size, (255, 255, 255))
+            if img.mode == 'RGBA':
+                background.paste(img, mask=img.split()[3])
+            else:
+                background.paste(img)
+            img = background
+        elif img.mode != 'RGB':
+            img = img.convert('RGB')
+
+        buffered = BytesIO()
+        img.save(buffered, format='JPEG', quality=95)
+        return base64.b64encode(buffered.getvalue()).decode('utf-8')
 
 
 def vlm_api(text, image_base64=None):
@@ -27,12 +47,16 @@ def vlm_api(text, image_base64=None):
     # 如果传入了 base64 则直接使用，否则读取 test.png
     img_data = image_base64 if image_base64 else encode_image("test.png")
 
+    # 根据 base64 前缀自动检测图片格式，使用正确的 MIME 类型
+    # PNG 以 iVBOR 开头，JPEG 以 /9j/ 开头
+    mime_type = "image/png" if img_data.startswith("iVBOR") else "image/jpeg"
+
     messages = [
         {
             "role": "user",
             "content": [
                 {"type": "text", "text": text},
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_data}"}}
+                {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{img_data}"}}
             ]
         }
     ]
