@@ -4,7 +4,7 @@ import time
 import requests
 import json
 
-from gui_vl import vlm
+from gui_vl import vlm, compress_screenshot_base64
 from gui_ocr import ocr
 from ocr_openrouter import OpenRouterDetector
 from gui_parser import parse_intent
@@ -29,7 +29,7 @@ def parse_json_response(response_text):
         json_str = response_text.split("```")[1].split("```")[0].strip()
     else:
         json_str = response_text.strip()
-    
+
     # 尝试解析逻辑
     try:
         return json.loads(json_str)
@@ -53,12 +53,12 @@ def parse_json_response(response_text):
 def parse_thought_and_action(response_text):
     thought = ""
     action_json = {}
-    
+
     import re
     thought_match = re.search(r'Thought:\s*(.*?)(?=Action:|$)', response_text, re.DOTALL)
     if thought_match:
         thought = thought_match.group(1).strip()
-        
+
     action_match = re.search(r'Action:\s*(\{.*\}|```json\s*\{.*\}\s*```|```\s*\{.*\}\s*```)', response_text, re.DOTALL)
     if action_match:
         action_str = action_match.group(1).strip()
@@ -68,7 +68,7 @@ def parse_thought_and_action(response_text):
             action_json = parse_json_response(response_text)
         except:
             pass
-            
+
     return thought, action_json
 
 # 验证结果
@@ -107,10 +107,10 @@ load_dotenv()
 
 def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_client_url: str, show_img: bool, session_id: str, device_type: str = "pc"):
     print(f"\n>>> 开始执行 ReAct 循环任务: {initial_intent}")
-    
+
     # 初始化当前意图
     redis_manager.set_task_intent(session_id, initial_intent)
-    
+
     # 1. 技能路由：根据总目标选择合适的技能
     print("正在分析任务意图，匹配专属技能...")
     skill_context = skill_manager.select_skill(initial_intent)
@@ -118,15 +118,19 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
         print("已加载专属技能指导。")
     else:
         print("未匹配到特定技能，使用通用模式。")
-        
+
     redis_manager.set_task_status(session_id, "running")
-    
+
     task_completed = False
     loop_count = 0
-    max_loops = max_attempts * 2 # 允许更多的循环次数以支持自愈
-    
+    max_loops = max_attempts * 2  # 允许更多的循环次数以支持自愈
+
+    # 分级压缩：连续定位失败次数，用于自动切换高清模式
+    consecutive_loc_failures = 0
+    used_hq_this_loop = False
+
     final_result = {"status": "failed", "reason": "达到最大循环次数"}
-    
+
     while not task_completed and loop_count < max_loops:
         # 检查是否被外部（如 /end 指令或新指令）强制终止或打断
         current_status = redis_manager.get_task_status(session_id)
@@ -138,14 +142,14 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
             print(f"检测到新指令打断，当前循环交出控制权并退出。")
             final_result = {"status": "interrupted", "reason": "被新指令打断"}
             break
-            
+
         loop_count += 1
         print(f"\n--- ReAct 循环 第 {loop_count}/{max_loops} 次 ---")
-        
+
         # 动态读取最新意图
         current_intent = redis_manager.get_task_intent(session_id) or initial_intent
         print(f"当前执行意图: {current_intent}")
-        
+
         # 1. 观察 (Observation) - 获取截图
         try:
             initial_res = requests.post(gui_client_url, json={
@@ -160,19 +164,24 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
         except Exception as e:
             print(f"请求截图失败: {e}")
             return {"status": "failed", "reason": f"请求截图失败: {e}"}
-            
+
         current_screenshot = initial_res.get("screenshot")
         if not current_screenshot:
             print(f"获取截图失败，服务端返回: {initial_res}")
             return {"status": "failed", "reason": f"获取截图失败: {initial_res.get('detail', '未知错误')}"}
-            
+
         # 获取历史记录
         agent_history = redis_manager.get_history(session_id)
-        
-        # 2. 思考与动作 (Thought & Action)
+
+        # 2. 图片压缩（节省 token）- 连续失败 >= 2 次时自动切换高清模式
+        use_hq = consecutive_loc_failures >= 2
+        compressed_img = compress_screenshot_base64(current_screenshot, high_quality=use_hq)
+        used_hq_this_loop = use_hq
+
+        # 3. 思考与动作 (Thought & Action)
         prompt = get_system_prompt(current_intent, history, agent_history, skill_context=skill_context, device_type=device_type)
         try:
-            response_text = vlm(prompt, current_screenshot)
+            response_text = vlm(prompt, compressed_img)
             print(f"[DEBUG] ReAct 原始响应:\n{response_text}")
             thought, action = parse_thought_and_action(response_text)
             print(f"Thought: {thought}")
@@ -181,7 +190,7 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
             print(f"解析 VLM 响应失败: {e}")
             redis_manager.add_history(session_id, "解析 VLM 响应失败", {}, f"Failed: {e}")
             continue
-            
+
         if not action:
             print("未能解析出有效的 Action")
             # 如果有 thought 但没有 action，且是观察类任务，或者已经重试多次，强制结束
@@ -191,7 +200,7 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
             else:
                 redis_manager.add_history(session_id, thought, {}, "Failed: 未能解析出有效的 Action")
                 continue
-            
+
         action_type = action.get("action")
         if action_type == "finish":
             print("Agent 判断任务已完成！")
@@ -212,31 +221,31 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
             redis_manager.set_task_status(session_id, "success")
             redis_manager.add_history(session_id, thought, action, "Success: 任务完成")
             break
-            
+
         if action_type == "wait_for_human":
             human_task = action.get("text", "请完成必要的操作")
             print(f"\n==================================================")
             print(f"🤖 Agent 请求人工介入: {human_task}")
             print(f"==================================================")
-            
+
             # 记录历史，说明正在等待人类介入
             redis_manager.add_history(session_id, thought, action, "Waiting: 等待人类完成操作")
             redis_manager.set_task_status(session_id, "waiting_for_human")
-            
+
             # 中断循环，返回状态给调用方
             final_result = {
-                "status": "waiting_for_human", 
-                "reason": human_task, 
+                "status": "waiting_for_human",
+                "reason": human_task,
                 "session_id": session_id,
                 "attempts": loop_count
             }
             if show_img:
                 final_result["img"] = current_screenshot
             return final_result
-            
+
         target_name = action.get("target")
         coords = None
-        
+
         # 3. 执行与记录
         if target_name:
             # 优先查 Redis 缓存
@@ -260,7 +269,7 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
                         print(f"UIA 定位成功，物理坐标: {coords}，已存入 Redis 缓存")
                 except Exception as e:
                     print(f"UIA 定位请求异常: {e}")
-                
+
                 if not coords:
                     # 尝试 OCR 定位
                     print(f"正在使用 OCR 定位目标: {target_name} ...")
@@ -284,12 +293,17 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
                             real_y = int(round((norm_y / 1000.0) * height))
                             coords = [real_x, real_y]
                             print(f"VLM 坐标换算成功: 物理坐标 {coords}")
-                        
+
         if not coords and action_type in ["click", "double_click"]:
             print(f"定位目标 {target_name} 失败，无法执行点击动作。")
+            consecutive_loc_failures += 1
+            if used_hq_this_loop:
+                print(f"[HQ] 已使用高清模式仍定位失败 (连续失败 {consecutive_loc_failures} 次)")
+            else:
+                print(f"[自动] 连续定位失败 {consecutive_loc_failures} 次，下次将自动切换高清模式")
             redis_manager.add_history(session_id, thought, action, "Failed: 目标定位失败")
             continue
-            
+
         req_data = {
             "action": action_type,
             "coords": coords or [0, 0],
@@ -297,7 +311,7 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
             "key": action.get("key", ""),
             "session_id": session_id
         }
-        
+
         try:
             if action_type == "clear_and_type":
                 print(f"执行 clear_and_type: 先点击并全选，然后输入 '{action.get('text', '')}'")
@@ -320,10 +334,10 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
             print(f"执行动作失败: {e}")
             redis_manager.add_history(session_id, thought, action, f"Failed: 执行动作异常 {e}")
             continue
-            
+
         # 等待界面响应
         time.sleep(2)
-        
+
         # 4. 核验 (Observation 更新)
         print("正在验证动作是否成功...")
         try:
@@ -333,7 +347,7 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
                 "session_id": session_id
             }).json()
             verify_screenshot = verify_res.get("screenshot")
-            
+
             verify_prompt = f"""
 我刚刚执行了动作：{action_type} 目标：{target_name}。
 请观察当前截图，判断该动作是否成功执行并产生了预期效果？
@@ -353,23 +367,31 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
             verification_text = vlm(verify_prompt, verify_screenshot)
             print(f"[DEBUG] 验证原始响应: {verification_text}")
             verification = parse_json_response(verification_text)
-            
+
             is_success = verification.get("is_success", False)
             reason = verification.get("reason", "未知原因")
         except Exception as e:
             print(f"验证过程异常: {e}")
             is_success = False
             reason = f"验证异常: {e}"
-            
+
         print(f"验证结果: {'成功' if is_success else '失败'} - {reason}")
-        
+
+        # 更新连续失败计数
+        if is_success:
+            consecutive_loc_failures = 0  # 成功后重置
+        else:
+            consecutive_loc_failures += 1
+            if not used_hq_this_loop and consecutive_loc_failures >= 2:
+                print(f"[自动] 连续验证失败 {consecutive_loc_failures} 次，下次将自动切换高清模式")
+
         # 5. 更新上下文
         observation = "Success" if is_success else f"Failed: {reason}"
         redis_manager.add_history(session_id, thought, action, observation)
-        
+
     if not task_completed:
         redis_manager.set_task_status(session_id, "failed")
-        
+
     # 统一兜底处理截图：确保最终返回结果中包含截图（如果 show_img 为 True）
     if show_img and "img" not in final_result:
         try:
@@ -385,17 +407,17 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
             # 如果请求失败，使用循环中最后一次成功获取的截图
             if 'current_screenshot' in locals():
                 final_result["img"] = current_screenshot
-                
+
     return final_result
 
 import uuid
 
 def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5, gui_client_url: str=os.getenv("GUI_CLIENT_URL"), show_img: bool=False, device_type: str="pc"):
     print(f"========== 开始执行总任务: {intent} ==========")
-    
+
     session_id = str(user_id)
     print(f"任务 Session ID (User ID): {session_id}")
-    
+
     # 处理强制结束指令
     if intent.strip() == "/end":
         print(f"收到强制结束指令，正在清理用户 {session_id} 的所有任务状态...")
@@ -406,10 +428,10 @@ def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5
             redis_manager.redis_client.delete(f"task:{session_id}:current_intent")
             redis_manager.redis_client.delete(f"task:{session_id}:summary")
             redis_manager.redis_client.delete(f"task:{session_id}:elements")
-            
+
             # 释放全局占用锁
             redis_manager.clear_global_active_user(session_id)
-            
+
             # 释放执行器锁
             requests.post(gui_client_url, json={
                 "action": "release_lock",
@@ -441,12 +463,12 @@ def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5
         old_intent = redis_manager.get_task_intent(session_id) or ""
         merged_intent = f"最初目标：{old_intent}\n用户最新补充/修改：{intent}"
         print(f"融合后的新意图:\n{merged_intent}")
-        
+
         # 2. 更新意图并标记打断状态
         redis_manager.set_task_intent(session_id, merged_intent)
         redis_manager.set_task_status(session_id, "interrupted")
         redis_manager.add_history(session_id, "系统通知", {"action": "update_intent"}, f"用户下达了新指令，重新评估规划: {intent}")
-        
+
         # 3. 等待旧循环退出 (最多等待 15 秒)
         wait_time = 0
         while wait_time < 15:
@@ -458,14 +480,14 @@ def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5
             # 简单起见，等待 3 秒通常足够旧循环在下一次检查时退出
             if wait_time >= 3:
                 break
-                
+
         print("接管控制权，启动新的 ReAct 循环...")
         # 重新设置为 running，开始新的循环
         redis_manager.set_task_status(session_id, "running")
         # 注意：这里直接调用 run_react_loop，它会继续使用之前的 history
         result = run_react_loop(merged_intent, history, max_attempts, gui_client_url, show_img, session_id, device_type)
         return result
-        
+
     elif status == "waiting_for_human":
         print("人类已完成操作，继续执行任务...")
         # 可以在这里追加一条历史记录，告诉模型人类已经完成了操作
@@ -477,7 +499,7 @@ def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5
             redis_manager.redis_client.delete(f"task:{session_id}:history")
         except:
             pass
-    
+
     try:
         # --- 新增：在语义切分前，先尝试获取锁（通过请求一次截图） ---
         print("正在检查服务端是否空闲...")
@@ -499,10 +521,10 @@ def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5
 
         # 直接使用 ReAct 循环处理总任务
         result = run_react_loop(intent, history, max_attempts, gui_client_url, show_img, session_id, device_type)
-        
+
         print("\n========== 总任务执行完毕 ==========")
         return result
-        
+
     finally:
         # 只有当任务真正结束（成功或失败）时，才释放锁。如果是等待人类，则保留锁（或根据业务需求决定是否释放）
         # 为了防止死锁，这里我们依然释放服务端的执行锁，因为等待人类期间不需要占用执行器
@@ -515,7 +537,7 @@ def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5
             }, timeout=3)
         except Exception as e:
             print(f"释放锁失败 (可能服务端已关闭): {e}")
-            
+
         # 释放全局占用锁 (如果任务是 waiting_for_human，则不释放，保持占用)
         current_status = redis_manager.get_task_status(session_id)
         if current_status != "waiting_for_human":
@@ -526,8 +548,8 @@ if __name__ == "__main__":
     user_id = input("请输入测试用户ID (默认 test_user_001): ") or "test_user_001"
     intent = input("请输出你的指令：")
     gui_client_url = input("请输入目标接口 (默认 http://192.168.66.42:8000/execute): ") or os.getenv("GUI_CLIENT_URL")
-    
+
     mock_history = []
-    
+
     response = run_agent_task(user_id=user_id, intent=intent, history=mock_history, gui_client_url=gui_client_url)
-    print(json.dumps(response,ensure_ascii=False,indent=4))
+    print(json.dumps(response, ensure_ascii=False, indent=4))
