@@ -327,6 +327,18 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
                 # 4. 输入新内容
                 req_data["action"] = "type"
                 response = requests.post(gui_client_url, json=req_data).json()
+                
+                # 执行 key 参数（如 Enter），完成地址栏导航等操作
+                key_to_press = action.get("key", "")
+                if key_to_press:
+                    time.sleep(0.5)
+                    print(f"执行 clear_and_type 的按键: {key_to_press}")
+                    requests.post(gui_client_url, json={
+                        "action": "key_press",
+                        "coords": coords or [0, 0],
+                        "key": key_to_press,
+                        "session_id": session_id
+                    })
             else:
                 response = requests.post(gui_client_url, json=req_data).json()
             print(f"动作执行完成: {action_type} on {target_name or 'None'}")

@@ -105,8 +105,8 @@ def get_system_prompt(total_intent, history, agent_history, current_ui_descripti
 【动作类型 (action)】:
 - `click` - 单击（一般用于获得焦点、单击网页链接、单击普通按钮等）
 - `double_click` - 双击（【重要】在桌面上打开应用、运行程序、打开文件夹/磁盘等，必须使用双击！）
-- `type` - 追加输入文字（在当前光标位置追加输入。必须在 text 字段提供要输入的文字）
-- `clear_and_type` - 清空并输入文字（【推荐】用于地址栏、搜索框等需要覆盖原有内容的场景。会自动全选清空再输入。必须在 text 字段提供要输入的文字）
+- `type` - 追加输入文字（在当前光标位置追加输入。必须在 text 字段提供要输入的文字。如果输入后需要按回车，可在 key 字段填 "enter"）
+- `clear_and_type` - 清空并输入文字（【推荐】用于地址栏、搜索框等需要覆盖原有内容的场景。会自动全选清空再输入。必须在 text 字段提供要输入的文字。如果输入后需要按回车，可在 key 字段填 "enter"）
 - `scroll` - 滚动页面（【注意】执行滚动时，必须将坐标指向需要滚动的区域内部。如果是全屏滚动，直接填 norm_x: 500, norm_y: 500。千万不要指向边缘的细长滚动条！支持上下左右，可指定距离，详见下方 JSON 示例）
 - `key_press` - 按下单个按键（如 "enter" 回车确认, "backspace" 退格删除, "delete" 删除, "esc" 等，必须在 key 字段提供按键名）
 - `hotkey` - 组合快捷键（此时必须在 text 字段提供组合键，如 "ctrl+a" 全选, "ctrl+c" 复制, "ctrl+v" 粘贴）
@@ -147,7 +147,7 @@ Action JSON 格式示例：
     "target": "目标名称（【极其重要】必须是屏幕上确切显示的文字，或标准的系统控件名称。绝对不要自己脑补加上'图标'、'按钮'、'输入框'等后缀！例如：应输出'此电脑'而不是'此电脑图标'，应输出'文件资源管理器'而不是'文件资源管理器图标'。如果没有具体目标则留空）",
     "action": "动作类型（如 click, type, finish 等）",
     "text": "输入文字或组合键（根据 action 类型填写，否则留空）",
-    "key": "单键名称（仅当 action 为 key_press 时填写，否则留空）",
+    "key": "单键名称（当 action 为 key_press，或需要在 type/clear_and_type 后附加按键时填写，如 'enter'，否则留空）",
     "scroll_dir": "滚动方向（仅当 action 为 scroll 时填写，可选: down, up, left, right。默认 down）",
     "scroll_dist": 整数（仅当 action 为 scroll 时填写，表示滚轮步数 wheel units。你必须根据估算像素自行计算该值，例如 200, 800, 1500 等，不要总是填 500）,
     "norm_x": 整数（0-1000，如果能从截图中直接确定目标中心点坐标则填写，否则填 -1）,
