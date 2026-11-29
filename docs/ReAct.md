@@ -1,40 +1,84 @@
-1. 定义 TAO 循环的标准结构在 ReAct 模式下，Agent 的每一次推理请求都应包含以下三个核心维度，并存储于 Redis 中以保持连贯性。Thought (思考)：这是 Agent 的“心路历程”。它必须结合当前截图与总目标，分析现状（例如：“我看到了登录按钮，但我需要先输入账号”），并解释为什么要执行下一步。Action (动作)：这是从思考中导出的具体指令。它必须是你 gui_main.py 能够解析的 JSON 动作（如 click, type, scroll）。  Observation (观察)：这是动作执行后的“感官反馈”。由 gui_main.py 返回的截图、OCR 结果以及 verify_task_success 的布尔值组成。  2. 核心逻辑实现 (伪代码参考)你可以将 gui_agent.py 中的执行逻辑重构为一个基于 while 循环的状态机：Pythondef run_react_loop(total_intent):
-    history = [] # 从 Redis 获取或初始化
-    while not task_completed:
-        # 1. 观察 (Observation)
-        current_screenshot = client.get_screenshot() # 调用 gui_main
-        gui_elements = ocr.detect(current_screenshot) # 获取 OCR 坐标[cite: 11]
-        
-        # 2. 思考与动作 (Thought & Action)
-        # 构建 Prompt，包含历史轨迹、当前 UI 描述和总目标
-        prompt = build_react_prompt(total_intent, history, gui_elements)
-        response = llm.generate(prompt) # 此时模型输出 Thought + Action
-        
-        thought = response.get("thought")
-        action = response.get("action")
-        
-        # 3. 执行与记录
-        result = client.execute(action) # 执行动作[cite: 11]
-        
-        # 4. 核验 (Observation 更新)
-        is_success = vlm.verify_task_success(action, client.get_screenshot()) #
-        
-        # 5. 更新上下文
-        step_record = {
-            "thought": thought,
-            "action": action,
-            "observation": "Success" if is_success else "Failed: " + result.get("error")
-        }
-        save_to_redis(session_id, step_record) # 存入 Redis 供下一步引用
-        
-        if is_success and "finish" in action:
-            task_completed = True
-3. Redis 中的上下文组织为了防止上下文爆炸，建议在 Redis 中按以下结构存储：KeyValue (示例)作用task:statusrunning / failed / success任务全局状态锁task:history[{"T": "...", "A": "...", "O": "..."}, ...]动作轨迹链，模型判断“我做过什么”  task:elements{"button_save": [100, 200], ...}缓存 OCR 坐标，减少重复扫描开销[cite: 11]task:summary"已成功登录，当前停留在报销审批页面"长程记忆摘要，用于压缩过长的 History4. 关键改进：引入“自愈”职责当 Observation 返回 Failed 时，ReAct 机制的优势就体现出来了。模型通过 Thought 可以进行逻辑修正：场景：点击“提交”没反应。以前：在循环里死磕点击[cite: 1]。完善后 (TAO)：Observation: 执行点击坐标 [500, 600] 后，页面未发生预期跳转。Thought: 我尝试点击了提交，但页面没动。观察截图发现上方出现了一个红色的红框提示“手机号格式错误”。我需要先修正手机号。Action: type(coords=[...], text="138...")5. 完善 Prompt 模板建议你需要强迫模型遵循特定的输出格式，例如：Current Context: {current_ui_description}
-Task History: {last_3_steps}
-Global Goal: {total_intent}请按以下格式输出：Thought: <你的分析>Action: <具体的 API 调用 JSON>通过这种实时重整，你的 gui_agent.py 就不再是一个死板的执行器，而是一个能根据界面反馈不断修正行为的“数字员工”。
+# 单 VLM ReAct 架构
 
+当前实现只保留一个模型入口：VLM。没有独立 LLM 意图拆解、OCR 定位、UIA/UIAutomator 查询或元素坐标缓存。
 
-redis:
-ip: 192.168.66.24
-数据库：13
-其它默认
+## 1. 每轮状态机
+
+```text
+Observation：执行器返回当前截图
+    ↓
+Thought + Action：VLM 根据目标、最近三步历史和截图决定下一步
+    ↓
+Validation：本地校验设备动作白名单、必填参数和归一化坐标
+    ↓
+Execution：归一化坐标换算为当前截图像素坐标，发送给执行器
+    ↓
+Memory：Redis 写入 Thought、Action 和 Executed 记录
+    ↓
+下一轮重新截图，核对上一步 expected_outcome
+```
+
+`Executed` 仅说明执行器接受并完成了动作调用，不代表业务目标已经实现。VLM 必须在下一轮根据新截图判断结果，避免重复点击。
+
+## 2. Action 核心字段
+
+```json
+{
+  "target": "保存",
+  "action": "click",
+  "text": "",
+  "key": "",
+  "scroll_dir": "down",
+  "scroll_dist": 500,
+  "norm_x": 500,
+  "norm_y": 500,
+  "expected_outcome": "出现保存成功提示或返回文档界面"
+}
+```
+
+点击、双击、长按、滚动和清空输入必须提供有效的 `norm_x`、`norm_y`。其他字段按动作需要填写。`finish` 和 `wait_for_human` 不需要坐标。
+
+## 3. 完成与结果返回
+
+所有任务统一进入 ReAct，包括截图和纯观察任务，不设置独立快速路径。
+
+- 截图任务：系统当前轮截图就是用户需要的结果。VLM 第一轮直接输出 `finish`，不得按 PrintScreen、打开截图工具或执行其他设备动作。
+- 纯观察任务：VLM 第一轮直接输出 `finish`，并在 `text` 中给出观察结论。
+- 已执行动作的任务：VLM 输出 `finish` 后，再用当前截图调用一次 `verify_task_success`。
+- 结果：包含 `status`、`reason`、`answer`、`attempts`、`before_img`、`after_img` 和 `action_count`；`before_img` 是任务开始画面，`after_img` 是最后一张可用画面，兼容字段 `img` 等于 `after_img`。不为返回结果额外截图，旧 `result` 文本也包含真实结论。
+- PC 与 Android 包装器均保留完整字段，`show_img=false` 不再清空结果图片。
+- 终检未确认成功：记录失败原因并继续 ReAct，不直接宣称成功。
+- 达到最大循环次数：任务失败并释放执行器锁。
+
+## 4. 单任务增量进度
+
+一个用户指令只启动一次 Agent。前端在等待 `POST /api/run_for_agent` 返回期间，通过 `GET /api/task_progress/{user_id}?after=N` 获取同一任务的进度，下次请求使用上次响应的 `next_seq`，不得通过重复调用 Agent 获取新状态。
+
+- `task_started` 携带任务前截图；`action_feedback` 携带上一步思考、动作和本轮观察。
+- 中间截图先缩小，再计算平均像素差异。变化大于 `SCREENSHOT_CHANGE_THRESHOLD`（默认 `0.02`）时才携带 `img`；相同或基本相同时只发文字。
+- `task_finished`、`task_failed`、`task_interrupted` 和 `waiting_for_human` 是结束事件。最后画面已经发送时，结束事件不再重复带图。
+- 纯截图或纯观察任务通常只有任务开始事件携带一张图；操作任务可展示任务前、任务后及中间变化画面。
+- 人在回路继续时保留原任务前截图和进度序号。新任务重置进度；`/end` 清理进度。
+
+## 5. Redis 状态
+
+| 键 | 用途 |
+|---|---|
+| `task:{session_id}:status` | `running`、`success`、`failed`、`interrupted`、`waiting_for_human` |
+| `task:{session_id}:current_intent` | 当前目标及用户中途补充 |
+| `task:{session_id}:history` | 最近动作的 Thought、Action、Observation |
+| `task:{session_id}:run_id` | 防止旧任务释放新任务的锁 |
+| `task:{session_id}:before_img` | 同一任务的任务前截图 |
+| `task:{session_id}:progress` | 带递增 `seq` 的进度事件列表 |
+| `task:{session_id}:progress_seq` | 当前进度序号，客户端以其为下次 `after` 游标 |
+| `global:active_user` | 全局执行占用保护 |
+
+不再使用 `task:{session_id}:elements`。旧坐标无法适应窗口移动、页面跳转和滚动，且会绕过当前 VLM 决策。
+
+## 6. 失败处理
+
+- 无有效 Action、JSON 非法、动作不支持、参数或坐标无效：在同一轮、同一截图下允许一次格式纠正；仍不合法则记录错误并立即终止，不开启下一轮。
+- 配额耗尽、模型服务暂停、认证或请求参数错误：即使被负载均衡包装成 502，也立即终止，不做内层重试或外层 ReAct 重试。
+- VLM 网络、普通限流或服务端故障：在明确超时内有限重试；仍不可用则终止任务，不再开启下一轮。
+- 执行器返回非成功状态：记录真实错误，不当作成功。
+- 扫码、刷脸、验证码或不确定的高风险操作：`wait_for_human`。

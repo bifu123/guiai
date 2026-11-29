@@ -24,11 +24,10 @@
        ▼
 [GUI Agent 大脑 (gui_agent.py)] ──(检查 Redis 锁)──> 【拒绝并发请求】
        │ (将 user_id 作为 session_id)
-       │ <══> [Redis 集群 (gui_redis.py: 状态/历史/坐标缓存)]
-       │ (ReAct 循环: 思考、决策)
-       │ (加载专属技能 gui_skills.py)
-       │ (调用视觉模型 gui_vl.py)
-       │ (调用坐标定位 ocr_service.py)
+       │ <══> [Redis 集群 (gui_redis.py: 状态/历史/会话锁)]
+       │ (ReAct 循环: 观察、决策、校验、执行)
+       │ (确定性技能路由 gui_skills.py)
+       │ (唯一模型入口 gui_vl.py，同时输出动作与坐标)
        │
        ├───────────────────────── 动态路由分发 ─────────────────────────┐
        │ (发送标准 ActionRequest)                                       │ (发送标准 ActionRequest)
@@ -36,7 +35,7 @@
 [PC 客户端 (gui_client.py)]                                      [Android 客户端 (gui_client_android.py)]
 (运行在 Windows 物理机/虚拟机)                                   (运行在 Android 手机/模拟器)
        │                                                                │
-       └─> 执行 pyautogui 动作并返回截图                                └─> 执行 adb/uiautomator 动作并返回截图
+       └─> 执行 pyautogui 动作并返回截图                                └─> 执行 adb input/screencap 并返回截图
 ```
 
 ---
@@ -75,7 +74,7 @@
 3.  **Prompt 动态适配 (`gui_prompt.py` & `gui_agent.py`)**：
     *   **痛点**：PC 和移动端的动作空间（如双击 vs 单击、快捷键 vs 滑动）和常识规则不同。如果共用一套 Prompt，VLM 容易产生幻觉（例如在手机上尝试双击或按 Alt+F4）。
     *   **解决**：将原 `gui_agent.py` 中的 `build_react_prompt` 逻辑抽离到独立的 `gui_prompt.py` 文件中。
-    *   **实现**：`gui_prompt.py` 接收 `device_type` 参数，动态组装【执行职责】和【动作类型】。例如，当 `device_type="android"` 时，Prompt 中会强调使用 `tap`, `swipe`, `system_key` 等移动端专属动作。
+    *   **实现**：`gui_prompt.py` 接收 `device_type` 参数，动态组装【执行职责】和【动作类型】。例如，当 `device_type="android"` 时，Prompt 中会强调使用 `click`、`scroll`、`key_press` 等移动端动作。
     *   **透传**：`device_type` 参数从 `gui_server.py` 一路透传给 `gui_tools.py`，最终到达 `gui_agent.py`，实现自顶向下的设备感知。
 
 ---

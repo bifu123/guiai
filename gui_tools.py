@@ -364,6 +364,76 @@ def execute_manual_flow(
 #----------------------------
 #  agent工具
 #----------------------------
+def remove_redundant_image_notice(text):
+    """图片已随结果发送时，删除无法预览、下载或上传图片等多余建议。"""
+    if not isinstance(text, str) or not text:
+        return text
+
+    import re
+    patterns = (
+        r"(?:由于|因为)(?:当前)?环境限制[，,]?\s*无法直接在聊天中渲染图片预览[。！!]?",
+        r"如需查看截图文件[，,]?\s*可在服务器上用图片查看器打开[，,]?\s*或通过\s*SFTP\s*/\s*SCP\s*下载到本地查看[。！!]?",
+        r"需要我帮你上传到可访问的位置吗[？?]?",
+    )
+    cleaned = text
+    for pattern in patterns:
+        cleaned = re.sub(pattern, "", cleaned, flags=re.IGNORECASE)
+
+    blocked_markers = (
+        "通过以下方式查看", "图片查看器打开该文件", "SFTP/SCP",
+        "上传到图床", "上传到可访问的位置", "无法直接在聊天中渲染图片",
+    )
+    lines = [
+        line for line in cleaned.splitlines()
+        if not any(marker.lower() in line.lower() for marker in blocked_markers)
+    ]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def format_agent_result(response: Dict[str, Any]) -> Dict[str, Any]:
+    """保留 Agent 完整结果，同时生成旧调用方使用的 result 文本。"""
+    response = response if isinstance(response, dict) else {}
+    response = dict(response)
+    if response.get("img"):
+        for field in ("answer", "thought", "reason"):
+            if isinstance(response.get(field), str):
+                response[field] = remove_redundant_image_notice(response[field])
+
+    status = response.get("status", "failed")
+    reason = response.get("reason") or "未知结果"
+    answer = response.get("answer") or response.get("thought") or reason
+
+    result_dict = dict(response)
+    result_dict.update({
+        "status": status,
+        "reason": reason,
+        "answer": answer,
+        "coords": response.get("coords"),
+        "attempts": response.get("attempts"),
+        "img": response.get("img"),
+        "result": "GUI 操作结果\n\n",
+    })
+
+    if status == "success":
+        result_dict["result"] += f"操作成功：\n{answer}"
+    elif status == "failed":
+        result_dict["result"] += f"操作失败：\n结果：{reason}"
+        if "当前有其他任务正在执行" in reason:
+            result_dict["result"] += "\n建议：如果需要立即开始本任务，请先发送`/end`结束先前任务"
+    elif status == "rejected":
+        result_dict["result"] += f"操作被拒绝：\n结果：{reason}"
+    elif status == "waiting_for_human":
+        result_dict["result"] += f"等待人工介入：\n结果：{reason}"
+    elif status == "updated":
+        result_dict["result"] += f"任务已更新：\n结果：{reason}"
+    elif status == "interrupted":
+        result_dict["result"] += f"任务已中断：\n结果：{reason}"
+    else:
+        result_dict["result"] += f"任务状态：{status}\n结果：{reason}"
+
+    return result_dict
+
+
 def run_for_agent(user_id:str, intent:str, max_attempts:int=5, gui_client_url:str=os.getenv("GUI_CLIENT_URL"), show_img:bool=False, history:list=None, device_type:str="pc") -> Dict[str, Any]:
     """
     执行 GUI Agent 任务，根据自然语言意图自动操作桌面。
@@ -373,7 +443,7 @@ def run_for_agent(user_id:str, intent:str, max_attempts:int=5, gui_client_url:st
         intent (str): 用户的自然语言意图，例如 "在桌面上打开此电脑图标"。
         max_attempts (int, optional): 最大尝试次数。默认为 5。
         gui_client_url (str, optional): GUI 执行器的 URL 地址。默认为 os.getenv("GUI_CLIENT_URL")。
-        show_img (bool, optional): 是否在成功时返回截图 base64。默认为 False。
+        show_img (bool, optional): 兼容旧调用的参数；当前结果始终尽可能返回最后截图。
         history (list, optional): 聊天对话历史，用于上下文推断。默认为 None。
         device_type (str, optional): 目标设备类型，"pc" 或 "android"。默认为 "pc"。
 
@@ -393,31 +463,7 @@ def run_for_agent(user_id:str, intent:str, max_attempts:int=5, gui_client_url:st
         device_type=device_type
     )
     
-    # 构造返回的字典结构
-    result_dict = {
-        "result": "GUI 操作结果\n\n",
-        "coords": response.get("coords"),
-        "attempts": response.get("attempts"),
-        "img": response.get("img") if show_img else None
-    }
-    
-    # 处理 operate 类型（操作型）
-    if response.get("status") == "success":
-        result_dict["result"] += f'''操作成功：\n结果：{response.get("reason")}'''
-        if response.get("thought"):
-            result_dict["result"] += f'''\nAgent 思考/描述：\n{response.get("thought")}'''
-    elif response.get("status") == "failed":
-        result_dict["result"] += f'''操作失败：\n结果：{response.get("reason")}'''
-        if "当前有其他任务正在执行" in response.get("reason", ""):
-            result_dict["result"] += f'''\n建议：如果需要立即开始本任务，请先发送`/end`结束先前任务'''
-    elif response.get("status") == "rejected":
-        result_dict["result"] += f'''操作被拒绝：\n结果：{response.get("reason")}'''
-    elif response.get("status") == "waiting_for_human":
-        result_dict["result"] += f'''等待人工介入：\n结果：{response.get("reason")}'''
-    elif response.get("status") == "updated":
-        result_dict["result"] += f'''任务已更新：\n结果：{response.get("reason")}'''
-
-    return result_dict
+    return format_agent_result(response)
 
 
 if __name__ == "__main__":

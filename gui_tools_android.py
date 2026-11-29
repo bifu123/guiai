@@ -370,32 +370,12 @@ def run_for_agent(user_id:str, intent:str, max_attempts:int=5, gui_client_url:st
         history=history, 
         max_attempts=max_attempts, 
         gui_client_url=gui_client_url, 
-        show_img=show_img
+        show_img=show_img,
+        device_type="android"
     )
     
-    result_dict = {
-        "result": "GUI 操作结果\n\n",
-        "coords": response.get("coords"),
-        "attempts": response.get("attempts"),
-        "img": response.get("img") if show_img else None
-    }
-    
-    if response.get("status") == "success":
-        result_dict["result"] += f'''操作成功：\n结果：{response.get("reason")}'''
-        if response.get("thought"):
-            result_dict["result"] += f'''\nAgent 思考/描述：\n{response.get("thought")}'''
-    elif response.get("status") == "failed":
-        result_dict["result"] += f'''操作失败：\n结果：{response.get("reason")}'''
-        if "当前有其他任务正在执行" in response.get("reason", ""):
-            result_dict["result"] += f'''\n建议：如果需要立即开始本任务，请先发送`/end`结束先前任务'''
-    elif response.get("status") == "rejected":
-        result_dict["result"] += f'''操作被拒绝：\n结果：{response.get("reason")}'''
-    elif response.get("status") == "waiting_for_human":
-        result_dict["result"] += f'''等待人工介入：\n结果：{response.get("reason")}'''
-    elif response.get("status") == "updated":
-        result_dict["result"] += f'''任务已更新：\n结果：{response.get("reason")}'''
-
-    return result_dict
+    from gui_tools import format_agent_result
+    return format_agent_result(response)
 
 
 if __name__ == "__main__":

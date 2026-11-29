@@ -42,14 +42,6 @@ description: 当用户意图包含对Android手机进行系统级控制（如回
   - 展开通知栏：调用 `window_control` 动作，`text` 参数设置为 `expand_notifications`。*(底层实现：`adb shell cmd statusbar expand-notifications`)*
   - 收起通知栏：调用 `window_control` 动作，`text` 参数设置为 `collapse_notifications`。*(底层实现：`adb shell cmd statusbar collapse`)*
 
-## 通讯指令 (电话/短信)
+## 通讯任务
 
-当用户意图包含拨打电话或发送短信时，请使用以下专门的动作：
-
-- **拨打电话**：
-  调用 `call` 动作，并将 `text` 参数设置为需要拨打的电话号码（例如 `10086`）。
-  *(底层实现：`adb shell am start -a android.intent.action.CALL -d tel:<电话号码>`)*
-
-- **发送短信**：
-  调用 `send_sms` 动作，并将 `text` 参数设置为 `手机号:短信内容` 的格式（例如 `10086:查询话费`）。
-  *(底层实现：通过 `adb shell am start -a android.intent.action.SENDTO` 调起短信界面并填充内容，随后模拟按键发送)*
+电话和短信通过当前截图中的拨号器、联系人或短信界面完成，不使用 Agent 的专用隐式发送动作。输入号码或内容后必须核对收件人；如果无法确认对象或发送后果，使用 `wait_for_human`，不要盲目确认。

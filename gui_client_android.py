@@ -10,8 +10,6 @@ import threading
 import sys
 import os
 import subprocess
-import re
-import xml.etree.ElementTree as ET
 from pydantic import BaseModel
 from typing import List, Optional
 
@@ -29,15 +27,15 @@ last_active_time = 0
 SESSION_TIMEOUT = 120 # 闲置超时时间（秒）
 session_lock = threading.Lock()
 
-# 基础目录配置，用于临时存放截图和布局文件
+# 基础目录配置，用于临时存放截图
 TEMP_DIR = "/sdcard/guiai_temp"
 os.system(f"adb shell mkdir -p {TEMP_DIR}")
 
 # 定义标准数据结构业务
 class ActionRequest(BaseModel):
-    action: str            # 动作类型: click, double_click, type, scroll, key_press, hotkey, screenshot, release_lock, find_element, drag, window_control, call
-    coords: List[int]      # 物理像素坐标: [x, y]
-    text: Optional[str] = "" # 输入的内容或查找的元素名称
+    action: str            # 动作类型: click, long_press, type, scroll, key_press, screenshot, release_lock 等
+    coords: List[int]      # VLM 归一化坐标换算后的物理像素坐标: [x, y]
+    text: Optional[str] = "" # 输入文本或系统控制参数
     key: Optional[str] = ""  # 特殊按键
     session_id: str = ""   # 任务会话 ID，用于独占控制
     scroll_dir: Optional[str] = None  # 滚动方向: down, up, left, right
@@ -83,41 +81,6 @@ def capture_screen_base64():
         print(f"截图读取失败: {e}")
         return ""
 
-def find_element_bounds(target_name: str) -> Optional[List[int]]:
-    """解析 Android 屏幕 UI 树，查找指定语义节点并返回中心坐标 [x, y]"""
-    remote_xml = f"{TEMP_DIR}/window_dump.xml"
-    local_xml = "window_dump_local.xml"
-    
-    # 导出 UI 布局
-    run_adb(f"uiautomator dump {remote_xml}")
-    subprocess.run(["adb", "pull", remote_xml, local_xml], capture_output=True)
-    
-    if not os.path.exists(local_xml):
-        return None
-
-    try:
-        tree = ET.parse(local_xml)
-        root = tree.getroot()
-        
-        # 遍历所有节点寻找匹配的 text 或 content-desc
-        for node in root.iter('node'):
-            text = node.attrib.get('text', '')
-            desc = node.attrib.get('content-desc', '')
-            
-            if target_name in text or target_name in desc:
-                bounds_str = node.attrib.get('bounds', '')
-                # bounds 格式: "[left,top][right,bottom]"
-                match = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', bounds_str)
-                if match:
-                    left, top, right, bottom = map(int, match.groups())
-                    center_x = left + (right - left) // 2
-                    center_y = top + (bottom - top) // 2
-                    return [center_x, center_y]
-    except Exception as e:
-        print(f"UI 树解析异常: {e}")
-    
-    return None
-
 # --- API 路由与动作分发业务 ---
 @app.post("/execute")
 def execute_action(req: ActionRequest):
@@ -152,28 +115,7 @@ def execute_action(req: ActionRequest):
         print(f"执行业务: {req.action} | 坐标: {req.coords} | 内容: {req.text or req.key} | Session: {req.session_id}")
 
         # --- 分发动作职责 ---
-        if req.action == "find_element":
-            print(f"正在分析 UI 树查找语义节点: {req.text}")
-            coords = find_element_bounds(req.text)
-            
-            if coords:
-                print(f"语义节点 '{req.text}' 定位成功，中心坐标: {coords}")
-                return {
-                    "status": "success",
-                    "action_performed": "find_element",
-                    "coords": coords,
-                    "screenshot": capture_screen_base64()
-                }
-            else:
-                print(f"未找到节点 '{req.text}'")
-                return {
-                    "status": "failed",
-                    "action_performed": "find_element",
-                    "reason": "Element not found in UI tree",
-                    "screenshot": capture_screen_base64()
-                }
-
-        elif req.action == "screenshot":
+        if req.action == "screenshot":
             # 仅拍照业务
             pass
 
@@ -216,7 +158,8 @@ def execute_action(req: ActionRequest):
             # 物理按键映射业务
             key_map = {
                 "enter": "66", "esc": "111", "backspace": "67", 
-                "home": "3", "back": "4", "tab": "61"
+                "home": "3", "back": "4", "tab": "61",
+                "recent": "187", "recents": "187"
             }
             keycode = key_map.get(req.key.lower(), "")
             if keycode:
@@ -297,6 +240,8 @@ def execute_action(req: ActionRequest):
                 run_adb("input keyevent 22") # 切换焦点到发送按钮（通用适配需微调）
                 run_adb("input keyevent 66") # Enter 键确认发送
 
+        else:
+            raise HTTPException(status_code=400, detail=f"不支持的动作: {req.action}")
 
         # --- 动作完成后统一回传最新系统状态 ---
         time.sleep(1.0) # 等待界面动画渲染完成
@@ -308,6 +253,8 @@ def execute_action(req: ActionRequest):
             "screenshot": new_screenshot
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"执行异常: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))

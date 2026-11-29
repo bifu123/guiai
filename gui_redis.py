@@ -30,15 +30,6 @@ class RedisContextManager:
         records = self.redis_client.lrange(f"task:{session_id}:history", 0, -1)
         return [json.loads(r) for r in records]
         
-    def set_element_coords(self, session_id, target_name, coords):
-        self.redis_client.hset(f"task:{session_id}:elements", target_name, json.dumps(coords))
-        
-    def get_element_coords(self, session_id, target_name):
-        coords_str = self.redis_client.hget(f"task:{session_id}:elements", target_name)
-        if coords_str:
-            return json.loads(coords_str)
-        return None
-        
     def set_summary(self, session_id, summary):
         self.redis_client.set(f"task:{session_id}:summary", summary)
         
@@ -50,7 +41,64 @@ class RedisContextManager:
         
     def get_task_intent(self, session_id):
         return self.redis_client.get(f"task:{session_id}:current_intent")
-        
+
+    # --- 任务前后截图与增量进度 ---
+    def reset_task_progress(self, session_id):
+        self.redis_client.delete(
+            f"task:{session_id}:progress",
+            f"task:{session_id}:progress_seq",
+            f"task:{session_id}:before_img",
+        )
+
+    def set_before_screenshot(self, session_id, screenshot):
+        if screenshot:
+            self.redis_client.set(f"task:{session_id}:before_img", screenshot)
+
+    def get_before_screenshot(self, session_id):
+        return self.redis_client.get(f"task:{session_id}:before_img")
+
+    def get_progress_seq(self, session_id):
+        value = self.redis_client.get(f"task:{session_id}:progress_seq")
+        return int(value or 0)
+
+    def add_progress(self, session_id, event, thought="", action=None,
+                     observation="", image_changed=False, image=None,
+                     change_ratio=None, action_count=0):
+        """写入一条增量事件；只有画面变化时才由调用方传入图片。"""
+        seq = self.redis_client.incr(f"task:{session_id}:progress_seq")
+        record = {
+            "seq": seq,
+            "event": event,
+            "thought": thought or "",
+            "action": action or {},
+            "observation": observation or "",
+            "image_changed": bool(image_changed),
+            "action_count": action_count,
+        }
+        if change_ratio is not None:
+            record["change_ratio"] = round(float(change_ratio), 6)
+        if image:
+            record["img"] = image
+        self.redis_client.rpush(
+            f"task:{session_id}:progress",
+            json.dumps(record, ensure_ascii=False),
+        )
+        return record
+
+    def get_task_progress(self, session_id, after=0):
+        records = self.redis_client.lrange(f"task:{session_id}:progress", 0, -1)
+        events = [json.loads(record) for record in records]
+        return [event for event in events if event.get("seq", 0) > after]
+
+    def get_last_progress_screenshot(self, session_id):
+        """人在回路或任务接管后，找到此前最后一张已发送图片，避免结束事件重复发图。"""
+        records = self.redis_client.lrange(f"task:{session_id}:progress", 0, -1)
+        for record in reversed(records):
+            event = json.loads(record)
+            if event.get("img"):
+                return event["img"]
+        return None
+
     # --- 全局占用锁机制 ---
     def set_global_active_user(self, session_id):
         """设置当前占用 Agent 的用户"""

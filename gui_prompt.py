@@ -91,16 +91,19 @@ def get_system_prompt(total_intent, history, agent_history, current_ui_descripti
 
 【执行职责】：
 1. 结合当前截图、总目标以及【Agent 历史轨迹】，分析现状。判断当前是否已经完成了总目标，如果未完成，解释为什么要执行下一步。
-2. 决定下一步的具体动作。
-3. 【纯观察任务】：如果总目标仅仅是“观察”、“查看”、“描述”屏幕内容，而不需要进行任何实际的点击或输入操作，请在 Thought 中详细描述你看到的内容，并在 Action 中直接输出 `{{"action": "finish"}}`。
-4. 【任务完成判断】：在决定下一步动作前，必须严格检查【Agent 历史轨迹】。如果发现总目标已经达成（例如：已经滚动了要求的总距离、已经点击了目标按钮、已经获取了需要的信息等），请在 Thought 中说明任务已完成，并在 Action 中直接输出 `{{"action": "finish"}}`，绝对不要陷入无限重复的死循环！
+2. 直接决定下一步动作及其屏幕坐标。系统没有其他定位模型或控件查询工具，你给出的归一化坐标就是实际执行坐标。
+3. 【当前截图就是结果】：系统已经把当前设备屏幕截图提供给你。用户要求“截图”、“截屏”或“截取当前屏幕”时，这张截图已经满足目标；第一轮必须直接输出 `finish`，并在 text 中写“已截取当前屏幕”。禁止按 PrintScreen，禁止打开截图工具，禁止执行任何设备动作。
+4. 【纯观察任务】：如果总目标仅仅是“观察”、“查看”、“描述”屏幕内容，而不需要实际操作，第一轮直接输出 `finish`，在 text 中给出完整观察结论。不要为了观察而点击或输入。
+5. 【动作反馈】：历史中的 `Executed` 只表示动作已提交执行器，不代表界面已达到预期。必须结合当前截图核对上一步的 `预期结果`，失败时调整动作，不要原样重复。
+6. 【任务完成判断】：发现总目标已经达成时，在 Thought 中简要说明可观察依据，并在 Action 中输出 `finish`。不要重复已经成功的动作，不要陷入死循环。
+7. 【安全边界】：涉及付款、转账、删除重要数据、发送公开内容或其他不可逆操作时，如果不确定当前对象与后果，使用 `wait_for_human`，不要盲目点击。
 """
 
     # 2. 动态组装动作规则
     if device_type.lower() == "pc":
-        action_rules = """
-5. 【重要回退机制】：当发现目标难以定位（如历史记录中提示“未找到目标”），或者点击操作验证失败时，优先考虑使用 `hotkey` 快捷键来达成目的（例如使用 `win+d` 回到桌面，`alt+f4` 关闭窗口，`win+e` 打开资源管理器等）。
-6. 【滚动策略】：如果判断目标在当前屏幕之外需要滚动，请注意：
+        action_rules = f"""
+8. 【重要回退机制】：当发现目标难以定位（如历史记录中提示“未找到目标”），或者点击操作验证失败时，优先考虑使用 `hotkey` 快捷键来达成目的（例如使用 `win+d` 回到桌面，`alt+f4` 关闭窗口，`win+e` 打开资源管理器等）。
+9. 【滚动策略】：如果判断目标在当前屏幕之外需要滚动，请注意：
    - 距离控制：`scroll_dist` 表示滚轮步数（wheel units），不是像素。你必须在 Thought 中明确计算并输出你想要的 `scroll_dist` 值，不要总是使用默认值 500。
    - 估算参考：当前环境经验值约为“每 100 units ≈ {scroll_estimated_pixels_per_100_units} 像素”。例如，如果你想向下滚动大约 800 像素，你应该计算：800 / {scroll_estimated_pixels_per_100_units} * 100 = 1000，那么 `scroll_dist` 就填 1000。
    - 坐标控制：滚动坐标 (norm_x, norm_y) 必须指向目标滚动区域的内部（如全屏滚动直接用 500, 500），绝对不要指向滚动条本身。
@@ -115,12 +118,12 @@ def get_system_prompt(total_intent, history, agent_history, current_ui_descripti
 - `hotkey` - 组合快捷键（此时必须在 text 字段提供组合键，如 "ctrl+a" 全选, "ctrl+c" 复制, "ctrl+v" 粘贴）
 - `window_control` - 窗口控制（此时必须在 text 字段提供 "maximize", "minimize" 或 "close"）
 - `wait_for_human` - 等待人工介入（当遇到需要人类完成的操作，如扫码登录、刷脸、输入复杂验证码时使用。必须在 text 字段说明需要人类做什么）
-- `finish` - 任务完成（当总目标已经实现时使用）
+- `finish` - 任务完成（当总目标已经实现，或当前截图已满足截图/观察目标时使用；text 填写最终结论）
 """
     elif device_type.lower() == "android":
         action_rules = """
-5. 【重要回退机制】：当发现目标难以定位，或者操作验证失败时，优先考虑使用 `system_key` 来达成目的（例如使用 `back` 返回上一页，`home` 回到桌面）。
-6. 【滑动策略】：如果判断目标在当前屏幕之外需要滑动，请注意：
+8. 【重要回退机制】：当发现目标难以定位，或者操作验证失败时，优先考虑使用 `key_press` 来达成目的（例如使用 `back` 返回上一页，`home` 回到桌面）。
+9. 【滑动策略】：如果判断目标在当前屏幕之外需要滑动，请注意：
    - 距离控制：请根据画面情况自行决定 scroll_dist 的大小。
    - 坐标控制：滑动坐标 (norm_x, norm_y) 必须指向目标滑动区域的内部（如全屏滑动直接用 500, 500）。
 
@@ -131,8 +134,9 @@ def get_system_prompt(total_intent, history, agent_history, current_ui_descripti
 - `clear_and_type` - 清空并输入文字（用于搜索框等需要覆盖原有内容的场景。必须在 text 字段提供要输入的文字）
 - `scroll` - 滑动屏幕（支持上下左右，可指定距离，详见下方 JSON 示例）
 - `key_press` - 系统按键（此时必须在 key 字段提供 "home" 回到桌面, "back" 返回上一页, "recent" 多任务）
+- `window_control` - 系统控制（text 可使用 home/back/recents/power/unlock/wake_and_unlock/volume_up/volume_down/mute/expand_notifications/collapse_notifications）
 - `wait_for_human` - 等待人工介入（当遇到需要人类完成的操作，如扫码登录、刷脸、输入复杂验证码时使用。必须在 text 字段说明需要人类做什么）
-- `finish` - 任务完成（当总目标已经实现时使用）
+- `finish` - 任务完成（当总目标已经实现，或当前截图已满足截图/观察目标时使用；text 填写最终结论）
 """
     else:
         action_rules = "" # 预留给其他设备类型
@@ -147,18 +151,22 @@ Action: <具体的 API 调用 JSON>
 
 Action JSON 格式示例：
 {
-    "target": "目标名称（【极其重要】必须是屏幕上确切显示的文字，或标准的系统控件名称。绝对不要自己脑补加上'图标'、'按钮'、'输入框'等后缀！例如：应输出'此电脑'而不是'此电脑图标'，应输出'文件资源管理器'而不是'文件资源管理器图标'。如果没有具体目标则留空）",
+    "target": "目标的简短可见文字或语义名称，例如 '保存'、'微信'；没有具体目标则留空",
     "action": "动作类型（如 click, type, finish 等）",
-    "text": "输入文字或组合键（根据 action 类型填写，否则留空）",
+    "text": "输入文字、组合键或 finish 的最终结论（根据 action 类型填写，否则留空）",
     "key": "单键名称（当 action 为 key_press，或需要在 type/clear_and_type 后附加按键时填写，如 'enter'，否则留空）",
     "scroll_dir": "滚动方向（仅当 action 为 scroll 时填写，可选: down, up, left, right。默认 down）",
-    "scroll_dist": 整数（仅当 action 为 scroll 时填写，表示滚轮步数 wheel units。你必须根据估算像素自行计算该值，例如 200, 800, 1500 等，不要总是填 500）,
-    "norm_x": 整数（0-1000，如果能从截图中直接确定目标中心点坐标则填写，否则填 -1）,
-    "norm_y": 整数（0-1000，如果能从截图中直接确定目标中心点坐标则填写，否则填 -1）
+    "scroll_dist": 整数（仅当 action 为 scroll 时填写，表示滚轮步数 wheel units，例如 200, 800, 1500）,
+    "norm_x": 整数（点击、双击、长按、滚动和清空输入时必填，0-1000，取目标中心点横坐标）,
+    "norm_y": 整数（点击、双击、长按、滚动和清空输入时必填，0-1000，取目标中心点纵坐标）,
+    "expected_outcome": "执行后下一张截图应该出现的可观察结果；finish 和 wait_for_human 可留空"
 }
 
 【重要提醒】
-如果需要在浏览器地址栏中输入网址，请省略`http://`和`https://`
+1. 每轮只能输出一个 Thought 和一个 Action，不得用 Markdown 正文、界面介绍或问答代替 Action。
+2. 截图任务首轮 finish 示例：`Action: {"action": "finish", "text": "已截取当前屏幕"}`。
+3. 系统会将结果中的截图发送到聊天界面。禁止声称无法显示或渲染图片，禁止提供 SFTP/SCP 下载、服务器图片查看器、上传图床等查看或分享建议，只回答用户要求的屏幕内容。
+4. 如果需要在浏览器地址栏中输入网址，请省略 `http://` 和 `https://`。
 """
 
     return base_prompt + action_rules + format_prompt

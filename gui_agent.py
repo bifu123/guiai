@@ -3,11 +3,11 @@ import base64
 import time
 import requests
 import json
+import re
+from io import BytesIO
+from PIL import Image, ImageChops, ImageStat
 
-from gui_vl import vlm, compress_screenshot_base64
-from gui_ocr import ocr
-from ocr_openrouter import OpenRouterDetector
-from gui_parser import parse_intent
+from gui_vl import vlm, compress_screenshot_base64, VLMError
 from gui_redis import redis_manager
 from gui_skills import skill_manager
 from gui_prompt import get_system_prompt
@@ -18,7 +18,6 @@ from dotenv import load_dotenv
 load_dotenv()
 
 gui_client_url = os.getenv("GUI_CLIENT_URL")
-ocr_detector = ocr
 
 # 从模型响应中提取并解析JSON
 def parse_json_response(response_text):
@@ -100,215 +99,383 @@ def verify_task_success(screenshot_base64, user_intent):
     print(f"[DEBUG] 验证原始响应: {response_text}")
     return parse_json_response(response_text)
 
-import os
-from dotenv import load_dotenv
 
-load_dotenv()
+PC_ACTIONS = {
+    "click", "double_click", "type", "clear_and_type", "scroll",
+    "key_press", "hotkey", "window_control", "wait_for_human", "finish"
+}
+ANDROID_ACTIONS = {
+    "click", "long_press", "type", "clear_and_type", "scroll",
+    "key_press", "window_control", "wait_for_human", "finish"
+}
+COORDINATE_ACTIONS = {"click", "double_click", "long_press", "scroll", "clear_and_type"}
 
-def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_client_url: str, show_img: bool, session_id: str, device_type: str = "pc"):
-    print(f"\n>>> 开始执行 ReAct 循环任务: {initial_intent}")
 
-    # 初始化当前意图
+def validate_action(action, device_type="pc"):
+    """在本地校验模型动作，避免格式错误或越界坐标直接进入执行器。"""
+    if not isinstance(action, dict):
+        raise ValueError("Action 必须是 JSON 对象")
+
+    action_type = action.get("action")
+    allowed_actions = ANDROID_ACTIONS if device_type.lower() == "android" else PC_ACTIONS
+    if action_type not in allowed_actions:
+        raise ValueError(f"不支持的 {device_type} 动作: {action_type}")
+
+    norm_values = []
+    for field in ("norm_x", "norm_y"):
+        value = action.get(field, -1)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{field} 必须是数字")
+        if value != -1 and not 0 <= value <= 1000:
+            raise ValueError(f"{field} 必须为 -1，或位于 0-1000")
+        value = int(value)
+        action[field] = value
+        norm_values.append(value)
+
+    if (norm_values[0] == -1) != (norm_values[1] == -1):
+        raise ValueError("norm_x 和 norm_y 必须同时提供")
+    if action_type in COORDINATE_ACTIONS and norm_values == [-1, -1]:
+        raise ValueError(f"{action_type} 必须提供有效的 norm_x 和 norm_y")
+
+    if action_type == "type" and not action.get("text"):
+        raise ValueError("type 必须提供 text")
+    if action_type == "key_press" and not action.get("key"):
+        raise ValueError("key_press 必须提供 key")
+    if action_type == "hotkey" and not action.get("text"):
+        raise ValueError("hotkey 必须提供 text")
+    if action_type == "wait_for_human" and not action.get("text"):
+        action["text"] = "请完成必要操作后通知 Agent 继续"
+    if action_type == "window_control":
+        if device_type.lower() == "android":
+            allowed_controls = {
+                "home", "back", "recents", "power", "unlock", "wake_and_unlock",
+                "volume_up", "volume_down", "mute", "expand_notifications", "collapse_notifications"
+            }
+        else:
+            allowed_controls = {"maximize", "minimize", "close"}
+        if action.get("text") not in allowed_controls:
+            raise ValueError(f"不支持的 {device_type} 窗口/系统控制: {action.get('text')}")
+
+    if action_type == "scroll":
+        direction = action.get("scroll_dir", "down") or "down"
+        if direction not in {"down", "up", "left", "right"}:
+            raise ValueError(f"不支持的滚动方向: {direction}")
+        distance = action.get("scroll_dist", 500)
+        if isinstance(distance, bool) or not isinstance(distance, (int, float)):
+            raise ValueError("scroll_dist 必须是数字")
+        distance = int(distance)
+        if not 1 <= distance <= 10000:
+            raise ValueError("scroll_dist 必须位于 1-10000")
+        action["scroll_dir"] = direction
+        action["scroll_dist"] = distance
+
+    return action
+
+
+def parse_and_validate_action(response_text, device_type="pc"):
+    """把模型文本转换为唯一合法动作；由调用方决定是否需要一次格式纠正。"""
+    thought, action = parse_thought_and_action(response_text)
+    if not action:
+        raise ValueError("未能解析出有效的 Action")
+    return thought, validate_action(action, device_type)
+
+
+def normalized_coords_to_pixels(action, screenshot_base64):
+    """将 VLM 的 0-1000 归一化坐标换算为当前截图的物理像素坐标。"""
+    norm_x, norm_y = action.get("norm_x", -1), action.get("norm_y", -1)
+    if norm_x == -1 and norm_y == -1:
+        return None
+
+    raw = screenshot_base64.split(",", 1)[1] if screenshot_base64.startswith("data:") else screenshot_base64
+    image_data = base64.b64decode(raw)
+    with Image.open(BytesIO(image_data)) as image:
+        width, height = image.size
+
+    real_x = min(width - 1, max(0, int(round(norm_x / 1000.0 * width))))
+    real_y = min(height - 1, max(0, int(round(norm_y / 1000.0 * height))))
+    return [real_x, real_y]
+
+
+def post_executor_action(gui_client_url, payload, timeout=30):
+    """执行一个动作并检查执行器结果，避免 HTTP 成功但业务失败被忽略。"""
+    response = requests.post(gui_client_url, json=payload, timeout=timeout)
+    result = response.json()
+    if response.status_code != 200 or result.get("status") != "success":
+        raise RuntimeError(f"执行器拒绝动作: HTTP {response.status_code}, {result}")
+    return result
+
+
+def screenshot_change_ratio(before_base64, after_base64):
+    """计算缩小后的平均像素差异，避免时钟或 Base64 编码差异造成重复发图。"""
+    if not before_base64 or not after_base64:
+        return 1.0
+    if before_base64 == after_base64:
+        return 0.0
+
+    def load_image(image_base64):
+        raw = image_base64.split(",", 1)[1] if image_base64.startswith("data:") else image_base64
+        with Image.open(BytesIO(base64.b64decode(raw))) as source:
+            return source.convert("RGB").resize((160, 120), Image.BILINEAR)
+
+    try:
+        before = load_image(before_base64)
+        after = load_image(after_base64)
+        difference = ImageChops.difference(before, after)
+        return sum(ImageStat.Stat(difference).mean) / (3 * 255.0)
+    except Exception as exc:
+        print(f"截图差异计算失败，按原始内容是否相同处理: {exc}")
+        return 0.0 if before_base64 == after_base64 else 1.0
+
+
+def screenshots_have_changed(before_base64, after_base64):
+    threshold = float(os.getenv("SCREENSHOT_CHANGE_THRESHOLD", "0.02"))
+    return screenshot_change_ratio(before_base64, after_base64) > threshold
+
+
+def run_react_loop(
+    initial_intent: str,
+    history: list,
+    max_attempts: int,
+    gui_client_url: str,
+    show_img: bool,
+    session_id: str,
+    device_type: str = "pc",
+    before_screenshot: str = None,
+):
+    """单 VLM ReAct 主链路：观察、决策、本地校验、执行，再观察。"""
+    print(f"\n>>> 开始执行单 VLM ReAct 任务: {initial_intent}")
+
     redis_manager.set_task_intent(session_id, initial_intent)
-
-    # 1. 技能路由：根据总目标选择合适的技能
-    print("正在分析任务意图，匹配专属技能...")
+    print("正在匹配技能指导...")
     skill_context = skill_manager.select_skill(initial_intent)
-    if skill_context:
-        print("已加载专属技能指导。")
-    else:
-        print("未匹配到特定技能，使用通用模式。")
-
+    print("已加载专属技能指导。" if skill_context else "未匹配到特定技能，使用通用模式。")
     redis_manager.set_task_status(session_id, "running")
 
     task_completed = False
     loop_count = 0
-    max_loops = max_attempts * 2  # 允许更多的循环次数以支持自愈
-
-    # 分级压缩：连续定位失败次数，用于自动切换高清模式
+    max_loops = max_attempts * 2
     consecutive_loc_failures = 0
-    used_hq_this_loop = False
-
     final_result = {"status": "failed", "reason": "达到最大循环次数"}
+    existing_history = redis_manager.get_history(session_id)
+    executed_action_count = sum(
+        1 for record in existing_history
+        if isinstance(record, dict)
+        and isinstance(record.get("A"), dict)
+        and record["A"].get("action") not in {None, "finish", "wait_for_human", "update_intent", "human_action"}
+    )
+    last_thought = ""
+    last_action = {}
+
+    if before_screenshot:
+        redis_manager.set_before_screenshot(session_id, before_screenshot)
+    else:
+        before_screenshot = redis_manager.get_before_screenshot(session_id)
+    current_screenshot = before_screenshot
+    previous_screenshot = before_screenshot
+    last_emitted_screenshot = redis_manager.get_last_progress_screenshot(session_id)
+    pending_action_feedback = None
 
     while not task_completed and loop_count < max_loops:
-        # 检查是否被外部（如 /end 指令或新指令）强制终止或打断
         current_status = redis_manager.get_task_status(session_id)
         if current_status == "failed":
-            print(f"检测到任务状态已被外部终止，退出循环。")
             final_result = {"status": "failed", "reason": "任务已被强制终止"}
             break
-        elif current_status == "interrupted":
-            print(f"检测到新指令打断，当前循环交出控制权并退出。")
+        if current_status == "interrupted":
             final_result = {"status": "interrupted", "reason": "被新指令打断"}
             break
 
         loop_count += 1
         print(f"\n--- ReAct 循环 第 {loop_count}/{max_loops} 次 ---")
-
-        # 动态读取最新意图
         current_intent = redis_manager.get_task_intent(session_id) or initial_intent
-        print(f"当前执行意图: {current_intent}")
 
-        # 1. 观察 (Observation) - 获取截图
+        # 1. 观察：每轮只取一次当前屏幕。
         try:
-            initial_res = requests.post(gui_client_url, json={
-                "action": "screenshot",
-                "coords": [0, 0],
-                "session_id": session_id
-            })
-            if initial_res.status_code == 429:
-                print("服务端返回 429: 当前有其他任务正在执行")
-                return {"status": "failed", "reason": "当前有其他任务正在执行，请稍后再试"}
-            initial_res = initial_res.json()
-        except Exception as e:
-            print(f"请求截图失败: {e}")
-            return {"status": "failed", "reason": f"请求截图失败: {e}"}
+            screenshot_response = requests.post(gui_client_url, json={
+                "action": "screenshot", "coords": [0, 0], "session_id": session_id
+            }, timeout=15)
+            if screenshot_response.status_code == 429:
+                final_result = {"status": "failed", "reason": "当前有其他任务正在执行，请稍后再试"}
+                break
+            screenshot_result = screenshot_response.json()
+        except Exception as exc:
+            final_result = {"status": "failed", "reason": f"请求截图失败: {exc}"}
+            break
 
-        current_screenshot = initial_res.get("screenshot")
+        current_screenshot = screenshot_result.get("screenshot")
         if not current_screenshot:
-            print(f"获取截图失败，服务端返回: {initial_res}")
-            return {"status": "failed", "reason": f"获取截图失败: {initial_res.get('detail', '未知错误')}"}
+            final_result = {"status": "failed", "reason": f"获取截图失败: {screenshot_result.get('detail', '未知错误')}"}
+            break
 
-        # 获取历史记录
+        if not before_screenshot:
+            before_screenshot = current_screenshot
+            redis_manager.set_before_screenshot(session_id, before_screenshot)
+            previous_screenshot = current_screenshot
+
+        if loop_count == 1 and redis_manager.get_progress_seq(session_id) == 0:
+            redis_manager.add_progress(
+                session_id, "task_started",
+                observation="任务已开始，已记录任务前屏幕",
+                image_changed=True, image=before_screenshot,
+                action_count=executed_action_count,
+            )
+            last_emitted_screenshot = before_screenshot
+
+        # 上一轮动作在此核对画面；相同画面只发文字，变化时才携带新图。
+        if pending_action_feedback:
+            change_ratio = screenshot_change_ratio(previous_screenshot, current_screenshot)
+            threshold = float(os.getenv("SCREENSHOT_CHANGE_THRESHOLD", "0.02"))
+            image_changed = change_ratio > threshold
+            action_info = pending_action_feedback["action"]
+            observation = (
+                f"动作 {action_info.get('action')} 已提交；画面有明显变化"
+                if image_changed else
+                f"动作 {action_info.get('action')} 已提交；画面未出现明显变化"
+            )
+            redis_manager.add_progress(
+                session_id, "action_feedback",
+                thought=pending_action_feedback["thought"],
+                action=action_info,
+                observation=observation,
+                image_changed=image_changed,
+                image=current_screenshot if image_changed else None,
+                change_ratio=change_ratio,
+                action_count=executed_action_count,
+            )
+            if image_changed:
+                last_emitted_screenshot = current_screenshot
+            pending_action_feedback = None
+
+        previous_screenshot = current_screenshot
         agent_history = redis_manager.get_history(session_id)
-
-        # 2. 图片压缩（节省 token）- 连续失败 >= 2 次时自动切换高清模式
         use_hq = consecutive_loc_failures >= 2
-        compressed_img = compress_screenshot_base64(current_screenshot, high_quality=use_hq)
-        used_hq_this_loop = use_hq
+        model_image = compress_screenshot_base64(current_screenshot, high_quality=use_hq)
 
-        # 3. 思考与动作 (Thought & Action)
-        prompt = get_system_prompt(current_intent, history, agent_history, skill_context=skill_context, device_type=device_type)
+        # 2. 决策：同一个 VLM 同时输出动作、坐标和预期结果。
+        prompt = get_system_prompt(
+            current_intent, history, agent_history,
+            skill_context=skill_context, device_type=device_type
+        )
         try:
-            response_text = vlm(prompt, compressed_img)
-            
-            # 检查是否在 VLM 思考期间被打断
+            response_text = vlm(prompt, model_image)
             if redis_manager.get_task_status(session_id) == "interrupted":
-                print("检测到新指令打断，放弃当前思考结果并退出循环。")
                 final_result = {"status": "interrupted", "reason": "被新指令打断"}
                 break
-                
             print(f"[DEBUG] ReAct 原始响应:\n{response_text}")
-            thought, action = parse_thought_and_action(response_text)
+            try:
+                thought, action = parse_and_validate_action(response_text, device_type)
+            except (ValueError, TypeError) as protocol_error:
+                # 只允许同一轮、同一截图纠正一次，不开启新的 ReAct 循环。
+                print(f"VLM 输出格式待纠正: {protocol_error}")
+                correction_prompt = f"""
+你刚才的 GUI Agent 响应不符合输出协议。请只纠正格式，不重新观察，不扩展任务。
+
+【总目标】
+{current_intent}
+
+【发现错误】
+{protocol_error}
+
+【原始响应】
+{response_text}
+
+【纠正规则】
+1. 只输出一个 Thought 和一个 Action JSON，不得输出 Markdown 正文或其他说明。
+2. 如果原始响应已经完成了屏幕观察，或当前截图已经满足截图目标，输出：
+   Thought: 当前截图已满足目标
+   Action: {{"action": "finish", "text": "在这里保留原始响应中的完整观察结论"}}
+3. 如果原始响应是在准备操作界面，则保留原操作意图并修正为合法 Action；click、double_click、long_press、scroll、clear_and_type 必须提供 0-1000 的 norm_x 和 norm_y。
+4. 不得把截图任务转换为 PrintScreen、hotkey、点击或打开截图工具。
+"""
+                response_text = vlm(correction_prompt, model_image)
+                if redis_manager.get_task_status(session_id) == "interrupted":
+                    final_result = {"status": "interrupted", "reason": "被新指令打断"}
+                    break
+                print(f"[DEBUG] ReAct 格式纠正响应:\n{response_text}")
+                thought, action = parse_and_validate_action(response_text, device_type)
+
+            action_type = action.get("action")
+            last_thought = thought
+            last_action = action
             print(f"Thought: {thought}")
             print(f"Action: {action}")
-        except Exception as e:
-            print(f"解析 VLM 响应失败: {e}")
-            redis_manager.add_history(session_id, "解析 VLM 响应失败", {}, f"Failed: {e}")
-            continue
+        except VLMError as exc:
+            # 内层已经完成有限重试；配额、认证和重试耗尽不得再触发外层 ReAct。
+            reason = f"VLM 调用终止: {exc}"
+            print(reason)
+            redis_manager.add_history(session_id, "VLM 调用终止", {}, f"Failed: {reason}")
+            final_result = {"status": "failed", "reason": reason, "attempts": loop_count}
+            break
+        except Exception as exc:
+            # 无 Action、JSON 非法、动作或坐标不合法均是本轮协议失败，禁止盲目重复请求。
+            reason = f"VLM 响应或动作协议错误: {exc}"
+            print(reason)
+            redis_manager.add_history(session_id, "VLM 响应或动作协议错误", {}, f"Failed: {exc}")
+            final_result = {"status": "failed", "reason": reason, "attempts": loop_count}
+            break
 
-        if not action:
-            print("未能解析出有效的 Action")
-            # 如果有 thought 但没有 action，且是观察类任务，或者已经重试多次，强制结束
-            if thought and ("查看" in current_intent or "观察" in current_intent or "描述" in current_intent or loop_count >= 3):
-                print("检测到纯观察任务或多次解析 Action 失败，强制结束任务。")
-                action = {"action": "finish"}
-            else:
-                redis_manager.add_history(session_id, thought, {}, "Failed: 未能解析出有效的 Action")
-                continue
-
-        action_type = action.get("action")
+        # 3. 完成前终检；首轮 finish 的截图/观察任务直接返回，不做额外模型调用。
         if action_type == "finish":
-            print("Agent 判断任务已完成！")
-            task_completed = True
-            final_result = {"status": "success", "reason": "任务完成", "attempts": loop_count, "thought": thought}
-            if show_img:
-                # 确保在 finish 时获取最新的截图
+            completion_reason = "任务完成"
+            has_action_history = any(
+                isinstance(record, dict)
+                and isinstance(record.get("A"), dict)
+                and record["A"].get("action") not in {None, "finish", "wait_for_human", "update_intent"}
+                for record in agent_history
+            )
+            if executed_action_count > 0 or has_action_history:
                 try:
-                    final_res = requests.post(gui_client_url, json={
-                        "action": "screenshot",
-                        "coords": [0, 0],
-                        "session_id": session_id
-                    }).json()
-                    final_result["img"] = final_res.get("screenshot", current_screenshot)
-                except Exception as e:
-                    print(f"获取最终截图失败: {e}")
-                    final_result["img"] = current_screenshot
+                    verification = verify_task_success(current_screenshot, current_intent)
+                    if not verification.get("is_success", False):
+                        reason = verification.get("reason", "VLM 终检未确认目标完成")
+                        redis_manager.add_history(session_id, thought, action, f"Failed: {reason}")
+                        continue
+                    completion_reason = verification.get("reason", completion_reason)
+                except VLMError as exc:
+                    reason = f"完成终检时 VLM 调用终止: {exc}"
+                    redis_manager.add_history(session_id, thought, action, f"Failed: {reason}")
+                    final_result = {"status": "failed", "reason": reason, "attempts": loop_count}
+                    break
+                except Exception as exc:
+                    reason = f"完成终检响应协议错误: {exc}"
+                    redis_manager.add_history(session_id, thought, action, f"Failed: {reason}")
+                    final_result = {"status": "failed", "reason": reason, "attempts": loop_count}
+                    break
+
+            task_completed = True
+            final_result = {
+                "status": "success", "reason": completion_reason,
+                "answer": action.get("text") or thought,
+                "attempts": loop_count, "thought": thought,
+                "img": current_screenshot
+            }
             redis_manager.set_task_status(session_id, "success")
-            redis_manager.add_history(session_id, thought, action, "Success: 任务完成")
+            redis_manager.add_history(session_id, thought, action, f"Success: {completion_reason}")
             break
 
         if action_type == "wait_for_human":
             human_task = action.get("text", "请完成必要的操作")
-            print(f"\n==================================================")
-            print(f"🤖 Agent 请求人工介入: {human_task}")
-            print(f"==================================================")
-
-            # 记录历史，说明正在等待人类介入
             redis_manager.add_history(session_id, thought, action, "Waiting: 等待人类完成操作")
             redis_manager.set_task_status(session_id, "waiting_for_human")
-
-            # 中断循环，返回状态给调用方
             final_result = {
-                "status": "waiting_for_human",
-                "reason": human_task,
-                "session_id": session_id,
-                "attempts": loop_count
+                "status": "waiting_for_human", "reason": human_task,
+                "answer": human_task, "session_id": session_id,
+                "attempts": loop_count, "img": current_screenshot
             }
-            if show_img:
-                final_result["img"] = current_screenshot
-            return final_result
+            break
 
-        target_name = action.get("target")
-        coords = None
+        # 4. 定位：只使用本轮 VLM 坐标，不读取旧坐标，不调用 UIA/OCR。
+        target_name = action.get("target", "")
+        try:
+            coords = normalized_coords_to_pixels(action, current_screenshot)
+        except Exception as exc:
+            coords = None
+            print(f"VLM 坐标换算失败: {exc}")
 
-        # 3. 执行与记录
-        if target_name:
-            # 优先查 Redis 缓存
-            cached_coords = redis_manager.get_element_coords(session_id, target_name)
-            if cached_coords:
-                print(f"命中 Redis 缓存坐标: {target_name} -> {cached_coords}")
-                coords = cached_coords
-            else:
-                # 尝试 UIA 定位
-                print(f"正在使用 UIAutomation 查找目标: {target_name} ...")
-                try:
-                    uia_res = requests.post(gui_client_url, json={
-                        "action": "find_element",
-                        "coords": [0, 0],
-                        "text": target_name,
-                        "session_id": session_id
-                    }, timeout=5).json()
-                    if uia_res.get("status") == "success" and uia_res.get("coords"):
-                        coords = uia_res.get("coords")
-                        redis_manager.set_element_coords(session_id, target_name, coords)
-                        print(f"UIA 定位成功，物理坐标: {coords}，已存入 Redis 缓存")
-                except Exception as e:
-                    print(f"UIA 定位请求异常: {e}")
-
-                if not coords:
-                    # 尝试 OCR 定位
-                    print(f"正在使用 OCR 定位目标: {target_name} ...")
-                    coords_result = ocr_detector.get_target_coords(current_screenshot, target_name)
-                    if coords_result:
-                        coords = [coords_result["x"], coords_result["y"]]
-                        redis_manager.set_element_coords(session_id, target_name, coords)
-                        print(f"OCR 定位成功，物理坐标: {coords}，已存入 Redis 缓存")
-                    else:
-                        # 尝试 VLM 坐标
-                        norm_x = action.get("norm_x", -1)
-                        norm_y = action.get("norm_y", -1)
-                        if norm_x != -1 and norm_y != -1:
-                            import base64
-                            from io import BytesIO
-                            from PIL import Image
-                            img_data = base64.b64decode(current_screenshot.replace('data:image/png;base64,', ''))
-                            with Image.open(BytesIO(img_data)) as img:
-                                width, height = img.size
-                            real_x = int(round((norm_x / 1000.0) * width))
-                            real_y = int(round((norm_y / 1000.0) * height))
-                            coords = [real_x, real_y]
-                            print(f"VLM 坐标换算成功: 物理坐标 {coords}")
-
-        if not coords and action_type in ["click", "double_click"]:
-            print(f"定位目标 {target_name} 失败，无法执行点击动作。")
+        if action_type in COORDINATE_ACTIONS and not coords:
             consecutive_loc_failures += 1
-            if used_hq_this_loop:
-                print(f"[HQ] 已使用高清模式仍定位失败 (连续失败 {consecutive_loc_failures} 次)")
-            else:
-                print(f"[自动] 连续定位失败 {consecutive_loc_failures} 次，下次将自动切换高清模式")
-            redis_manager.add_history(session_id, thought, action, "Failed: 目标定位失败")
+            message = f"VLM 未提供可用的归一化坐标，无法执行 {action_type}"
+            print(message)
+            redis_manager.add_history(session_id, thought, action, f"Failed: {message}")
             continue
 
         req_data = {
@@ -316,130 +483,102 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
             "coords": coords or [0, 0],
             "text": action.get("text", ""),
             "key": action.get("key", ""),
-            "session_id": session_id
+            "session_id": session_id,
+            "scroll_dir": action.get("scroll_dir"),
+            "scroll_dist": action.get("scroll_dist")
         }
 
+        # 5. 执行：普通动作不在此处再次调用模型，下一张截图即为反馈。
         try:
-            if action_type == "clear_and_type":
-                print(f"执行 clear_and_type: 先点击并全选，然后输入 '{action.get('text', '')}'")
-                # 1. 点击获取焦点
-                requests.post(gui_client_url, json={"action": "click", "coords": coords or [0, 0], "session_id": session_id})
+            if action_type == "clear_and_type" and device_type.lower() != "android":
+                post_executor_action(gui_client_url, {
+                    "action": "click", "coords": coords, "session_id": session_id
+                })
                 time.sleep(0.5)
-                # 2. 全选 (ctrl+a)
-                requests.post(gui_client_url, json={"action": "hotkey", "coords": coords or [0, 0], "text": "ctrl+a", "session_id": session_id})
+                post_executor_action(gui_client_url, {
+                    "action": "hotkey", "coords": coords, "text": "ctrl+a", "session_id": session_id
+                })
                 time.sleep(0.5)
-                # 3. 退格删除 (backspace) 确保清空
-                requests.post(gui_client_url, json={"action": "key_press", "coords": coords or [0, 0], "key": "backspace", "session_id": session_id})
+                post_executor_action(gui_client_url, {
+                    "action": "key_press", "coords": coords, "key": "backspace", "session_id": session_id
+                })
                 time.sleep(0.5)
-                # 4. 输入新内容
                 req_data["action"] = "type"
-                response = requests.post(gui_client_url, json=req_data).json()
-                
-                # 执行 key 参数（如 Enter），完成地址栏导航等操作
-                key_to_press = action.get("key", "")
-                if key_to_press:
-                    time.sleep(0.5)
-                    print(f"执行 clear_and_type 的按键: {key_to_press}")
-                    requests.post(gui_client_url, json={
-                        "action": "key_press",
-                        "coords": coords or [0, 0],
-                        "key": key_to_press,
-                        "session_id": session_id
-                    })
-            else:
-                response = requests.post(gui_client_url, json=req_data).json()
-            print(f"动作执行完成: {action_type} on {target_name or 'None'}")
-        except Exception as e:
-            print(f"执行动作失败: {e}")
-            redis_manager.add_history(session_id, thought, action, f"Failed: 执行动作异常 {e}")
+
+            post_executor_action(gui_client_url, req_data)
+            key_to_press = action.get("key", "")
+            if action_type in {"type", "clear_and_type"} and key_to_press:
+                time.sleep(0.5)
+                post_executor_action(gui_client_url, {
+                    "action": "key_press", "coords": coords or [0, 0],
+                    "key": key_to_press, "session_id": session_id
+                })
+            executed_action_count += 1
+            consecutive_loc_failures = 0
+            print(f"动作已提交执行器: {action_type}，目标: {target_name or 'None'}，坐标: {coords or [0, 0]}")
+        except Exception as exc:
+            redis_manager.add_history(session_id, thought, action, f"Failed: 执行动作异常 {exc}")
+            redis_manager.add_progress(
+                session_id, "action_failed", thought=thought, action=action,
+                observation=f"执行动作异常: {exc}", image_changed=False,
+                action_count=executed_action_count,
+            )
             continue
 
-        # 检查是否在动作执行期间被打断
         if redis_manager.get_task_status(session_id) == "interrupted":
-            print("检测到新指令打断，放弃后续验证和历史记录写入并退出循环。")
             final_result = {"status": "interrupted", "reason": "被新指令打断"}
             break
 
-        # 等待界面响应
         time.sleep(2)
-
-        # 4. 核验 (Observation 更新)
-        print("正在验证动作是否成功...")
-        try:
-            verify_res = requests.post(gui_client_url, json={
-                "action": "screenshot",
-                "coords": [0, 0],
-                "session_id": session_id
-            }).json()
-            verify_screenshot = verify_res.get("screenshot")
-
-            verify_prompt = f"""
-我刚刚执行了动作：{action_type} 目标：{target_name}。
-请观察当前截图，判断该动作是否成功执行并产生了预期效果？
-
-如果成功，请严格输出 JSON 格式：
-{{
-    "is_success": true,
-    "reason": "判断成功的理由"
-}}
-
-如果失败，请严格输出 JSON 格式：
-{{
-    "is_success": false,
-    "reason": "判断失败的理由"
-}}
-"""
-            verification_text = vlm(verify_prompt, verify_screenshot)
-            print(f"[DEBUG] 验证原始响应: {verification_text}")
-            verification = parse_json_response(verification_text)
-
-            is_success = verification.get("is_success", False)
-            reason = verification.get("reason", "未知原因")
-        except Exception as e:
-            print(f"验证过程异常: {e}")
-            is_success = False
-            reason = f"验证异常: {e}"
-
-        print(f"验证结果: {'成功' if is_success else '失败'} - {reason}")
-
-        # 检查是否在验证期间被打断
-        if redis_manager.get_task_status(session_id) == "interrupted":
-            print("检测到新指令打断，放弃历史记录写入并退出循环。")
-            final_result = {"status": "interrupted", "reason": "被新指令打断"}
-            break
-
-        # 更新连续失败计数
-        if is_success:
-            consecutive_loc_failures = 0  # 成功后重置
-        else:
-            consecutive_loc_failures += 1
-            if not used_hq_this_loop and consecutive_loc_failures >= 2:
-                print(f"[自动] 连续验证失败 {consecutive_loc_failures} 次，下次将自动切换高清模式")
-
-        # 5. 更新上下文
-        observation = "Success" if is_success else f"Failed: {reason}"
+        expected_outcome = action.get("expected_outcome", "产生与当前目标一致的可观察变化")
+        observation = f"Executed: {action_type}; 下一张截图必须核对预期结果: {expected_outcome}"
         redis_manager.add_history(session_id, thought, action, observation)
+        pending_action_feedback = {"thought": thought, "action": action}
 
-    if not task_completed:
+    if not task_completed and final_result.get("status") == "failed":
         redis_manager.set_task_status(session_id, "failed")
 
-    # 统一兜底处理截图：确保最终返回结果中包含截图（如果 show_img 为 True）
-    if show_img and "img" not in final_result:
-        try:
-            print("正在获取最终兜底截图...")
-            final_res = requests.post(gui_client_url, json={
-                "action": "screenshot",
-                "coords": [0, 0],
-                "session_id": session_id
-            }, timeout=5).json()
-            final_result["img"] = final_res.get("screenshot", current_screenshot)
-        except Exception as e:
-            print(f"获取最终兜底截图失败: {e}")
-            # 如果请求失败，使用循环中最后一次成功获取的截图
-            if 'current_screenshot' in locals():
-                final_result["img"] = current_screenshot
+    # 不再为结果额外截图。before_img 固定为任务开始画面，after_img 为最后一张可用画面。
+    # show_img 仅保留 API 兼容；调用方即使传 false，也不会丢失已经获得的结果图片。
+    after_screenshot = current_screenshot or before_screenshot
+    final_result.update({
+        "before_img": before_screenshot,
+        "after_img": after_screenshot,
+        "img": after_screenshot,
+        "action_count": executed_action_count,
+    })
+    final_result.setdefault("attempts", loop_count)
+
+    # 单任务只写一条结束事件。若最后画面已经随任务开始或动作反馈发送，则只发文字结论。
+    final_status = final_result.get("status", "failed")
+    terminal_event = {
+        "success": "task_finished",
+        "failed": "task_failed",
+        "interrupted": "task_interrupted",
+        "waiting_for_human": "waiting_for_human",
+    }.get(final_status, "task_finished")
+    final_change_ratio = (
+        screenshot_change_ratio(last_emitted_screenshot, after_screenshot)
+        if after_screenshot else None
+    )
+    final_image_changed = bool(
+        after_screenshot
+        and final_change_ratio > float(os.getenv("SCREENSHOT_CHANGE_THRESHOLD", "0.02"))
+    )
+    redis_manager.add_progress(
+        session_id,
+        terminal_event,
+        thought=final_result.get("thought") or last_thought,
+        action=last_action,
+        observation=final_result.get("answer") or final_result.get("reason") or "任务已结束",
+        image_changed=final_image_changed,
+        image=after_screenshot if final_image_changed else None,
+        change_ratio=final_change_ratio,
+        action_count=executed_action_count,
+    )
 
     return final_result
+
 
 import uuid
 
@@ -459,7 +598,7 @@ def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5
             redis_manager.redis_client.delete(f"task:{session_id}:history")
             redis_manager.redis_client.delete(f"task:{session_id}:current_intent")
             redis_manager.redis_client.delete(f"task:{session_id}:summary")
-            redis_manager.redis_client.delete(f"task:{session_id}:elements")
+            redis_manager.reset_task_progress(session_id)
 
             # 释放全局占用锁
             redis_manager.clear_global_active_user(session_id)
@@ -525,18 +664,34 @@ def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5
 
     elif status == "waiting_for_human":
         print("人类已完成操作，继续执行任务...")
-        # 可以在这里追加一条历史记录，告诉模型人类已经完成了操作
+        # 保留原任务历史、进度序号和任务前截图。
         redis_manager.add_history(session_id, "人类介入", {"action": "human_action"}, "Success: 人类已完成操作")
     elif status in ["success", "failed"]:
         print(f"任务已结束 (状态: {status})，将作为新任务重新开始。")
-        # 清理旧的历史记录，准备开始新任务
         try:
             redis_manager.redis_client.delete(f"task:{session_id}:history")
-        except:
+        except Exception:
             pass
 
+    # running 已在上方接管；waiting_for_human 属于同一任务。其他状态均开启新进度流。
+    if status != "waiting_for_human":
+        redis_manager.reset_task_progress(session_id)
+
+    def fail_before_react(reason):
+        redis_manager.set_task_status(session_id, "failed")
+        redis_manager.add_progress(
+            session_id, "task_failed", observation=reason,
+            image_changed=False, action_count=0,
+        )
+        return {
+            "status": "failed", "reason": reason, "attempts": 0,
+            "before_img": None, "after_img": None, "img": None,
+            "action_count": 0,
+        }
+
+    initial_screenshot = None
     try:
-        # --- 新增：在语义切分前，先尝试获取锁（通过请求一次截图） ---
+        # 新任务利用这次锁检查同时记录 before；人在回路继续时不覆盖原 before。
         print("正在检查服务端是否空闲...")
         try:
             check_res = requests.post(gui_client_url, json={
@@ -546,17 +701,23 @@ def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5
             }, timeout=10)
             if check_res.status_code == 429:
                 print("服务端返回 429: 当前有其他任务正在执行，放弃本次任务")
-                return {"status": "failed", "reason": "当前有其他任务正在执行，请稍后再试"}
+                return fail_before_react("当前有其他任务正在执行，请稍后再试")
+            check_result = check_res.json()
+            if status != "waiting_for_human":
+                initial_screenshot = check_result.get("screenshot")
         except Exception as e:
             print(f"检查服务端状态失败: {e}")
-            return {"status": "failed", "reason": f"无法连接到执行器服务端: {e}"}
+            return fail_before_react(f"无法连接到执行器服务端: {e}")
 
         # 获取全局占用锁
         redis_manager.set_global_active_user(session_id)
         redis_manager.redis_client.set(f"task:{session_id}:run_id", current_run_id)
 
-        # 直接使用 ReAct 循环处理总任务
-        result = run_react_loop(intent, history, max_attempts, gui_client_url, show_img, session_id, device_type)
+        # 直接使用 ReAct 循环处理总任务；继续人工任务时传 None，从 Redis 读取原任务前截图。
+        result = run_react_loop(
+            intent, history, max_attempts, gui_client_url, show_img,
+            session_id, device_type, before_screenshot=initial_screenshot,
+        )
 
         print("\n========== 总任务执行完毕 ==========")
         return result

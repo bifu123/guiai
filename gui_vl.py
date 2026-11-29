@@ -2,6 +2,7 @@
 import base64
 import time
 import os
+import openai
 from openai import OpenAI
 from dotenv import load_dotenv
 
@@ -14,6 +15,44 @@ VL_IMAGE_QUALITY = int(os.getenv("VL_IMAGE_QUALITY", "85"))
 VL_IMAGE_HQ_MAX_SIZE = int(os.getenv("VL_IMAGE_HQ_MAX_SIZE", "2048"))
 VL_IMAGE_HQ_QUALITY = int(os.getenv("VL_IMAGE_HQ_QUALITY", "92"))
 VL_IMAGE_MAX_KB = int(os.getenv("VL_IMAGE_MAX_KB", "500"))
+VLM_TIMEOUT_SECONDS = float(os.getenv("VLM_TIMEOUT_SECONDS", "90"))
+VLM_MAX_RETRIES = max(1, int(os.getenv("VLM_MAX_RETRIES", "3")))
+
+
+class VLMError(RuntimeError):
+    """VLM 调用失败；ReAct 主循环收到后应终止任务，而不是开启新一轮。"""
+
+
+class VLMFatalError(VLMError):
+    """配额、认证、参数等确定性错误，重试不会改变结果。"""
+
+
+class VLMServiceError(VLMError):
+    """网络或服务异常已完成有限重试，但仍未获得可用响应。"""
+
+
+def _is_fatal_vlm_error(exc):
+    """识别被负载均衡包装在 502 中的配额耗尽等确定性错误。"""
+    error_text = str(exc).lower()
+    fatal_markers = (
+        "setlimitexceeded",
+        "usage limit",
+        "service has been paused",
+        "insufficient_quota",
+        "quota exceeded",
+    )
+    if any(marker in error_text for marker in fatal_markers):
+        return True
+
+    if isinstance(exc, (
+        openai.AuthenticationError,
+        openai.PermissionDeniedError,
+        openai.BadRequestError,
+        openai.NotFoundError,
+    )):
+        return True
+
+    return getattr(exc, "status_code", None) in {400, 401, 403, 404, 422}
 
 
 def encode_image(image_path, high_quality=False, max_size=None, quality=None):
@@ -92,7 +131,7 @@ def vlm_api(text, image_base64=None, high_quality=False):
     base_url = os.getenv("VLM_BASE_URL", "http://192.168.66.43:9382/vlm/v1")
     model = os.getenv("VLM_MODEL", "gpt-4o")
 
-    client = OpenAI(api_key=api_key, base_url=base_url)
+    client = OpenAI(api_key=api_key, base_url=base_url, timeout=VLM_TIMEOUT_SECONDS)
 
     # 如果传入了 base64 则直接使用，否则读取 test.png
     img_data = image_base64 if image_base64 else encode_image("test.png", high_quality=high_quality)
@@ -111,8 +150,13 @@ def vlm_api(text, image_base64=None, high_quality=False):
         }
     ]
 
-    max_retries = 10
-    for attempt in range(max_retries):
+    retryable_errors = (
+        openai.APIConnectionError,
+        openai.APITimeoutError,
+        openai.RateLimitError,
+        openai.InternalServerError,
+    )
+    for attempt in range(VLM_MAX_RETRIES):
         try:
             response = client.chat.completions.create(
                 model=model,
@@ -121,17 +165,25 @@ def vlm_api(text, image_base64=None, high_quality=False):
                 temperature=0.01
             )
             content = response.choices[0].message.content
-            if content is None or content.strip() == "":
-                raise ValueError("模型返回了空内容，可能是限流导致的降级响应")
-            return content
-        except Exception as e:
-            if attempt < max_retries - 1:
-                print(f"调用模型失败 (尝试 {attempt + 1}/{max_retries}): {e}")
-                print("等待 2 秒后重试...")
-                time.sleep(2)
-            else:
-                print(f"调用模型失败，已达到最大重试次数: {e}")
-                raise e
+            if content is not None and content.strip():
+                return content
+
+            # 空响应允许有限重试。
+            error = VLMServiceError("模型返回了空内容")
+        except Exception as exc:
+            if _is_fatal_vlm_error(exc):
+                raise VLMFatalError(f"VLM 确定性错误，停止重试: {exc}") from exc
+            if not isinstance(exc, retryable_errors):
+                raise VLMFatalError(f"VLM 请求错误，停止重试: {exc}") from exc
+            error = exc
+
+        if attempt >= VLM_MAX_RETRIES - 1:
+            print(f"调用 VLM 失败，已达到最大重试次数: {error}")
+            raise VLMServiceError(f"VLM 已完成有限重试但仍不可用: {error}") from error
+
+        delay = min(2 ** attempt, 8)
+        print(f"调用 VLM 失败 (尝试 {attempt + 1}/{VLM_MAX_RETRIES}): {error}；{delay} 秒后重试")
+        time.sleep(delay)
 
 
 def compress_screenshot_base64(image_base64, high_quality=False, max_size=None, quality=None):

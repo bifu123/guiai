@@ -135,6 +135,25 @@ def api_run_for_agent(req: AgentRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
+@app.get("/api/task_progress/{user_id}")
+def api_task_progress(user_id: str, after: int = 0):
+    """按 seq 增量读取任务进度；相同画面的中间事件不携带图片。"""
+    try:
+        after = max(0, after)
+        events = redis_manager.get_task_progress(user_id, after=after)
+        status = redis_manager.get_task_status(user_id) or "unknown"
+        return {
+            "session_id": user_id,
+            "status": status,
+            "events": events,
+            "next_seq": redis_manager.get_progress_seq(user_id),
+            "done": status in {"success", "failed", "interrupted", "waiting_for_human"},
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 if __name__ == "__main__":
     print("启动 GUI Agent Server...")
     uvicorn.run(app, host="0.0.0.0", port=8001)

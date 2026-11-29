@@ -6,25 +6,52 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+def get_task_progress_url(gui_server_url, user_id):
+    """由任务接口地址推导同服务的增量进度接口。"""
+    server_base = gui_server_url.rstrip("/")
+    suffix = "/api/run_for_agent"
+    if server_base.endswith(suffix):
+        server_base = server_base[:-len(suffix)]
+    return f"{server_base}/api/task_progress/{user_id}"
+
+
+def render_progress_event(event):
+    """把一条事件交给聊天前端；无 img 的事件仍然展示思考和动作文字。"""
+    if event.get("thought"):
+        print(f"[思考] {event['thought']}")
+    if event.get("action"):
+        print(f"[动作] {json.dumps(event['action'], ensure_ascii=False)}")
+    if event.get("observation"):
+        print(f"[观察] {event['observation']}")
+    if event.get("img"):
+        # 此处调用聊天前端的图片消息接口，不要再用一次 Agent 请求获取图片。
+        print(f"[GUI] 发送第 {event['seq']} 条事件中的变化截图...")
+
+
+def poll_task_progress(user_id, gui_server_url, after=0):
+    """只读取 after 之后的事件；返回新的游标，调用方下次必须继续传该游标。"""
+    try:
+        response = requests.get(
+            get_task_progress_url(gui_server_url, user_id),
+            params={"after": after}, timeout=10,
+        )
+        response.raise_for_status()
+        progress = response.json()
+        for event in progress.get("events", []):
+            render_progress_event(event)
+        return max(after, int(progress.get("next_seq") or after))
+    except requests.exceptions.RequestException as exc:
+        # 进度轮询失败不启动新任务，也不中断正在执行的原始 POST 请求。
+        print(f"[进度暂时不可用] {exc}")
+        return after
+
+
 # 向 GUI Agent 发起请求，通过直接操作电脑桌面的方式来完成目标任务
 def gui_trask_invoke(intent:str, user_id:str, gui_server_url:str="http://192.168.66.41:8001/api/run_for_agent", gui_client_url:str="http://192.168.66.42:8000/execute", history:dict=None, device_type:str="pc"):
     """
-    向 GUI Agent 发起请求，通过直接操作电脑桌面的方式来完成目标任务
-    Args:
-        intent: (str) 操作电脑的指令。如：请打此电脑
-        user_id: (str) 用户的user_id
-        gui_server_url: (str) GUI 服务端，默认为`http://192.168.66.41:8001/api/run_for_agent`
-        gui_client_url: (str) GUI 客户端，默认为`http://192.168.66.42:8000/execute`
-        history: (dict) 聊天历史上下文
-        device_type: (str) 设备类型，"pc" 或 "android"
-    Returns:
-        操作结果提示(dict)
-    Notice：
-        - 输入指令后会后台执行，你可以随时发送新指令或发送`/end`终止任务
-        - GUI Agent 执行时，如果不是补充、更改、修正已发出指令，请耐心等待返回结果
+    一个用户指令只启动一个 Agent POST；等待期间增量轮询同一任务的进度。
+    纯观察任务通常只有 task_started 携带一张图；操作任务由事件流提供前后及变化截图。
     """
-    
-    # 构造请求数据，匹配 gui_server.py 中的 AgentRequest 模型
     payload = {
         "user_id": user_id,
         "intent": intent,
@@ -34,28 +61,47 @@ def gui_trask_invoke(intent:str, user_id:str, gui_server_url:str="http://192.168
         "show_img": True,
         "device_type": device_type
     }
-    
     print(f"\n[线程启动] 正在向 {gui_server_url} 发送请求: {intent}")
-    
-    try:
-        response = requests.post(gui_server_url, json=payload)
-        response.raise_for_status() # 检查 HTTP 错误
-        
-        result = response.json()
-        
-        if result.get("img"):
-            print('[GUI] 发送图片到聊天界面...')
-            
+
+    result_holder = {}
+    request_done = threading.Event()
+
+    def request_task():
+        try:
+            response = requests.post(gui_server_url, json=payload)
+            response.raise_for_status()
+            result_holder["result"] = response.json()
+        except requests.exceptions.RequestException as exc:
+            message = f"\n[请求失败] (意图: {intent}): {exc}"
+            if exc.response is not None:
+                message = f"服务器返回: {exc.response.text}"
+            result_holder["result"] = message
+        finally:
+            request_done.set()
+
+    request_thread = threading.Thread(target=request_task, daemon=True)
+    request_thread.start()
+
+    next_seq = 0
+    while not request_done.wait(timeout=1.0):
+        next_seq = poll_task_progress(user_id, gui_server_url, after=next_seq)
+
+    # POST 返回前结束事件已经写入 Redis，最后再 drain 一次，防止最后一批事件尚未消费。
+    next_seq = poll_task_progress(user_id, gui_server_url, after=next_seq)
+    request_thread.join()
+
+    result = result_holder.get("result", "未获得任务结果")
+    if isinstance(result, dict):
+        # 图片已经由进度事件展示，最终响应只打印文字，避免 before/after/img 再渲染一遍。
+        text_result = {
+            key: f"<截图 Base64，{len(value)} 字符>" if key in {"before_img", "after_img", "img"} and isinstance(value, str)
+            else value
+            for key, value in result.items()
+        }
+        print(json.dumps(text_result, ensure_ascii=False, indent=2))
+    else:
         print(result)
-        
-        return result
-        
-    except requests.exceptions.RequestException as e:
-        result = f"\n[请求失败] (意图: {intent}): {e}"
-        if hasattr(e, 'response') and e.response is not None:
-            result = f"服务器返回: {e.response.text}"
-        print(result)
-        return result
+    return result
 
 
 # 向 GUI Server 发起手动流程自动化请求，按预定义的步骤列表顺次执行桌面操作
