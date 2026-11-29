@@ -182,6 +182,13 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
         prompt = get_system_prompt(current_intent, history, agent_history, skill_context=skill_context, device_type=device_type)
         try:
             response_text = vlm(prompt, compressed_img)
+            
+            # 检查是否在 VLM 思考期间被打断
+            if redis_manager.get_task_status(session_id) == "interrupted":
+                print("检测到新指令打断，放弃当前思考结果并退出循环。")
+                final_result = {"status": "interrupted", "reason": "被新指令打断"}
+                break
+                
             print(f"[DEBUG] ReAct 原始响应:\n{response_text}")
             thought, action = parse_thought_and_action(response_text)
             print(f"Thought: {thought}")
@@ -347,6 +354,12 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
             redis_manager.add_history(session_id, thought, action, f"Failed: 执行动作异常 {e}")
             continue
 
+        # 检查是否在动作执行期间被打断
+        if redis_manager.get_task_status(session_id) == "interrupted":
+            print("检测到新指令打断，放弃后续验证和历史记录写入并退出循环。")
+            final_result = {"status": "interrupted", "reason": "被新指令打断"}
+            break
+
         # 等待界面响应
         time.sleep(2)
 
@@ -389,6 +402,12 @@ def run_react_loop(initial_intent: str, history: list, max_attempts: int, gui_cl
 
         print(f"验证结果: {'成功' if is_success else '失败'} - {reason}")
 
+        # 检查是否在验证期间被打断
+        if redis_manager.get_task_status(session_id) == "interrupted":
+            print("检测到新指令打断，放弃历史记录写入并退出循环。")
+            final_result = {"status": "interrupted", "reason": "被新指令打断"}
+            break
+
         # 更新连续失败计数
         if is_success:
             consecutive_loc_failures = 0  # 成功后重置
@@ -428,7 +447,8 @@ def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5
     print(f"========== 开始执行总任务: {intent} ==========")
 
     session_id = str(user_id)
-    print(f"任务 Session ID (User ID): {session_id}")
+    current_run_id = str(uuid.uuid4())
+    print(f"任务 Session ID (User ID): {session_id}, Run ID: {current_run_id}")
 
     # 处理强制结束指令
     if intent.strip() == "/end":
@@ -479,7 +499,6 @@ def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5
         # 2. 更新意图并标记打断状态
         redis_manager.set_task_intent(session_id, merged_intent)
         redis_manager.set_task_status(session_id, "interrupted")
-        redis_manager.add_history(session_id, "系统通知", {"action": "update_intent"}, f"用户下达了新指令，重新评估规划: {intent}")
 
         # 3. 等待旧循环退出 (最多等待 15 秒)
         wait_time = 0
@@ -493,9 +512,13 @@ def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5
             if wait_time >= 3:
                 break
 
+        # 4. 写入历史记录，确保在旧任务退出后写入，避免被旧任务的动作结果覆盖
+        redis_manager.add_history(session_id, "系统通知", {"action": "update_intent"}, f"用户下达了新指令，重新评估规划: {intent}")
+
         print("接管控制权，启动新的 ReAct 循环...")
         # 重新设置为 running，开始新的循环
         redis_manager.set_task_status(session_id, "running")
+        redis_manager.redis_client.set(f"task:{session_id}:run_id", current_run_id)
         # 注意：这里直接调用 run_react_loop，它会继续使用之前的 history
         result = run_react_loop(merged_intent, history, max_attempts, gui_client_url, show_img, session_id, device_type)
         return result
@@ -530,6 +553,7 @@ def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5
 
         # 获取全局占用锁
         redis_manager.set_global_active_user(session_id)
+        redis_manager.redis_client.set(f"task:{session_id}:run_id", current_run_id)
 
         # 直接使用 ReAct 循环处理总任务
         result = run_react_loop(intent, history, max_attempts, gui_client_url, show_img, session_id, device_type)
@@ -538,22 +562,27 @@ def run_agent_task(user_id: str, intent: str, history: list, max_attempts: int=5
         return result
 
     finally:
-        # 只有当任务真正结束（成功或失败）时，才释放锁。如果是等待人类，则保留锁（或根据业务需求决定是否释放）
-        # 为了防止死锁，这里我们依然释放服务端的执行锁，因为等待人类期间不需要占用执行器
-        print(f"正在释放任务 Session 锁: {session_id}")
-        try:
-            requests.post(gui_client_url, json={
-                "action": "release_lock",
-                "coords": [0, 0],
-                "session_id": session_id
-            }, timeout=3)
-        except Exception as e:
-            print(f"释放锁失败 (可能服务端已关闭): {e}")
+        # 检查是否仍然拥有 run_id，防止旧任务释放新任务的锁
+        active_run_id = redis_manager.redis_client.get(f"task:{session_id}:run_id")
+        if active_run_id and active_run_id != current_run_id:
+            print(f"当前任务已被新任务接管 (run_id 不匹配)，跳过锁释放。")
+        else:
+            # 只有当任务真正结束（成功或失败）时，才释放锁。如果是等待人类，则保留锁（或根据业务需求决定是否释放）
+            # 为了防止死锁，这里我们依然释放服务端的执行锁，因为等待人类期间不需要占用执行器
+            print(f"正在释放任务 Session 锁: {session_id}")
+            try:
+                requests.post(gui_client_url, json={
+                    "action": "release_lock",
+                    "coords": [0, 0],
+                    "session_id": session_id
+                }, timeout=3)
+            except Exception as e:
+                print(f"释放锁失败 (可能服务端已关闭): {e}")
 
-        # 释放全局占用锁 (如果任务是 waiting_for_human，则不释放，保持占用)
-        current_status = redis_manager.get_task_status(session_id)
-        if current_status != "waiting_for_human":
-            redis_manager.clear_global_active_user(session_id)
+            # 释放全局占用锁 (如果任务是 waiting_for_human，则不释放，保持占用)
+            current_status = redis_manager.get_task_status(session_id)
+            if current_status != "waiting_for_human":
+                redis_manager.clear_global_active_user(session_id)
 
 if __name__ == "__main__":
     # 保持你的 API Key 不变

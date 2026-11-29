@@ -79,6 +79,9 @@ def get_system_prompt(total_intent, history, agent_history, current_ui_descripti
 你是一个能够操作 {device_type.upper()} GUI 的智能助手。你需要通过观察屏幕截图，思考当前状态，并决定下一步动作。
 
 【总目标】: {total_intent}
+
+【重要提示】如果总目标中包含“用户最新补充/修改”的内容，这代表用户对你之前的行为进行了纠正或补充。你必须**高度重视**这部分内容，立即停止之前的错误尝试，并严格按照用户的最新指示调整你的行动计划。
+
 {skill_section}{chat_history_section}
 【Agent 历史轨迹 (最近3步)】:
 {agent_history_str}
