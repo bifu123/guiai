@@ -44,8 +44,8 @@ Memory：Redis 写入 Thought、Action 和 Executed 记录
 
 - 截图任务：系统当前轮截图就是用户需要的结果。VLM 第一轮直接输出 `finish`，不得按 PrintScreen、打开截图工具或执行其他设备动作。
 - 纯观察任务：VLM 第一轮直接输出 `finish`，并在 `text` 中给出观察结论。
-- 已执行动作的任务：VLM 输出 `finish` 后，再用当前截图调用一次 `verify_task_success`。
-- 结果：包含 `status`、`reason`、`answer`、`attempts`、`before_img`、`after_img` 和 `action_count`；`before_img` 是任务开始画面，`after_img` 是最后一张可用画面，兼容字段 `img` 等于 `after_img`。不为返回结果额外截图，旧 `result` 文本也包含真实结论。
+- 已执行动作的任务：VLM 输出 `finish` 后，先重新取一张当前屏幕（`FINISH_SCREENSHOT_ATTEMPTS` 次、间隔 `FINISH_SCREENSHOT_INTERVAL` 秒），再用这张新鲜截图调用一次 `verify_task_success`。动作后 1 秒的截图常常仍是白屏或加载中的旧画面，若不刷新会出现"文字已加载完成、图片还是旧的"错配。
+- 结果：包含 `status`、`reason`、`answer`、`attempts`、`before_img`、`after_img`、`action_count` 和 `screenshot_refreshed`（结束前是否成功刷新到新画面）；`before_img` 是任务开始画面，`after_img` 是结束前刷新的当前画面，取图失败时回退为最后一张可用画面，兼容字段 `img` 等于 `after_img`。
 - PC 与 Android 包装器均保留完整字段，`show_img=false` 不再清空结果图片。
 - 终检未确认成功：记录失败原因并继续 ReAct，不直接宣称成功。
 - 达到最大循环次数：任务失败并释放执行器锁。
@@ -56,8 +56,8 @@ Memory：Redis 写入 Thought、Action 和 Executed 记录
 
 - `task_started` 携带任务前截图；`action_feedback` 携带上一步思考、动作和本轮观察。
 - 中间截图先缩小，再计算平均像素差异。变化大于 `SCREENSHOT_CHANGE_THRESHOLD`（默认 `0.02`）时才携带 `img`；相同或基本相同时只发文字。
-- `task_finished`、`task_failed`、`task_interrupted` 和 `waiting_for_human` 是结束事件。最后画面已经发送时，结束事件不再重复带图。
-- 纯截图或纯观察任务通常只有任务开始事件携带一张图；操作任务可展示任务前、任务后及中间变化画面。
+- `task_finished`、`task_failed`、`task_interrupted` 和 `waiting_for_human` 是结束事件。结束图代表用户最终结论，默认始终携带 `img`（`ALWAYS_SEND_RESULT_IMAGE=1`）；设为 `0` 时退回"仅画面变化才带图"。
+- 纯截图或纯观察任务只有 `task_started` 和结束事件携带图片；操作任务可展示任务前、任务后及中间变化画面。
 - 人在回路继续时保留原任务前截图和进度序号。新任务重置进度；`/end` 清理进度。
 
 ## 5. Redis 状态

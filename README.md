@@ -36,13 +36,13 @@ GET /api/task_progress/{user_id}?after=0
 
 响应中的 `events` 只包含 `seq > after` 的记录；前端处理后，下次使用响应的 `next_seq` 作为 `after`。`done=true` 表示本轮执行已经成功、失败、被打断或正在等待人工介入。人在回路继续时沿用原任务历史、进度序号和 `before_img`，只有全新任务才重置进度。
 
-- `task_started`：记录任务前屏幕。
-- `action_feedback`：包含上一步的 `thought`、`action` 和本轮 `observation`；画面有明显变化时才带 `img`，相同或基本相同时只发文字。
+- `task_started`：记录任务前屏幕。默认不推送开始图（`SEND_BEFORE_IMAGE=0`），设 `SEND_BEFORE_IMAGE=1` 才会随该事件发送图片。
+- `action_feedback`：包含上一步的 `thought`、`action` 和本轮 `observation`；默认只发文字、不推送中间图（`SEND_PROGRESS_IMAGE=0`），设 `SEND_PROGRESS_IMAGE=1` 才会在画面有明显变化时携带 `img`。
 - `action_failed`：执行器拒绝或执行异常，提供文字反馈。
-- `task_finished`、`task_failed`、`task_interrupted`、`waiting_for_human`：结束事件；若最后画面已经发送，则不再重复携带图片。
+- `task_finished`、`task_failed`、`task_interrupted`、`waiting_for_human`：结束事件；默认始终携带结果图（`ALWAYS_SEND_RESULT_IMAGE=1`）。
 - 图片变化按缩小后的平均像素差异判断，默认阈值 `0.02`，可用 `SCREENSHOT_CHANGE_THRESHOLD` 调整。
 
-纯截图或纯观察任务的进度流通常只有 `task_started` 携带一张图，结束事件只携带真实文字结论。操作任务可展示任务前、任务后以及中间明显变化的画面。若调用方不使用进度事件而只渲染最终响应，应对相同的 `before_img` 和 `after_img` 做展示去重。完整轮询方式见 `api_example.py`。
+默认配置下，聊天窗口每个任务只会收到 **一张结束图** 加文字结论，不出现开始图、中间过程图与结束图之间的重复刷屏。`before_img`、`after_img` 与各步骤的 `change_ratio` 仍完整记录在结果和 Redis 中，需要复盘或自行渲染时数据不缺失。想查看完整执行过程（开始图 + 每一步变化图）时，把 `SEND_BEFORE_IMAGE` 与 `SEND_PROGRESS_IMAGE` 同时设为 `1`。完整轮询方式见 `api_example.py`。
 
 ## 核心模块
 

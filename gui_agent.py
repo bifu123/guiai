@@ -5,7 +5,8 @@ import requests
 import json
 import re
 from io import BytesIO
-from PIL import Image, ImageChops, ImageStat
+from PIL import Image
+from gui_image import screenshot_change_ratio, screenshots_have_changed
 
 from gui_vl import vlm, compress_screenshot_base64, VLMError
 from gui_redis import redis_manager
@@ -205,31 +206,78 @@ def post_executor_action(gui_client_url, payload, timeout=30):
     return result
 
 
-def screenshot_change_ratio(before_base64, after_base64):
-    """计算缩小后的平均像素差异，避免时钟或 Base64 编码差异造成重复发图。"""
-    if not before_base64 or not after_base64:
-        return 1.0
-    if before_base64 == after_base64:
-        return 0.0
-
-    def load_image(image_base64):
-        raw = image_base64.split(",", 1)[1] if image_base64.startswith("data:") else image_base64
-        with Image.open(BytesIO(base64.b64decode(raw))) as source:
-            return source.convert("RGB").resize((160, 120), Image.BILINEAR)
-
+def take_screenshot(gui_client_url, session_id, timeout=15):
+    """向执行器请求一张当前屏幕；失败或服务端被占用时返回 (None, 原因)。"""
     try:
-        before = load_image(before_base64)
-        after = load_image(after_base64)
-        difference = ImageChops.difference(before, after)
-        return sum(ImageStat.Stat(difference).mean) / (3 * 255.0)
+        response = requests.post(gui_client_url, json={
+            "action": "screenshot", "coords": [0, 0], "session_id": session_id
+        }, timeout=timeout)
     except Exception as exc:
-        print(f"截图差异计算失败，按原始内容是否相同处理: {exc}")
-        return 0.0 if before_base64 == after_base64 else 1.0
+        return None, f"请求截图失败: {exc}"
+    if response.status_code == 429:
+        return None, "当前有其他任务正在执行，请稍后再试"
+    try:
+        result = response.json()
+    except Exception as exc:
+        return None, f"截图响应解析失败: {exc}"
+    screenshot = result.get("screenshot")
+    if not screenshot:
+        return None, f"获取截图失败: {result.get('detail', '未知错误')}"
+    return screenshot, None
 
 
-def screenshots_have_changed(before_base64, after_base64):
-    threshold = float(os.getenv("SCREENSHOT_CHANGE_THRESHOLD", "0.02"))
-    return screenshot_change_ratio(before_base64, after_base64) > threshold
+def capture_fresh_screenshot(gui_client_url, session_id, attempts=None, interval=None):
+    """
+    结束前重新取图：动作后 1 秒的截图常常仍是加载中的旧画面，
+    终检、结果图和结束事件必须基于同一张当前画面，避免解读与图片错配。
+    取不到新图时返回 None，调用方保留原有最后可用画面。
+    """
+    attempts = int(os.getenv("FINISH_SCREENSHOT_ATTEMPTS", "3")) if attempts is None else attempts
+    interval = float(os.getenv("FINISH_SCREENSHOT_INTERVAL", "1.0")) if interval is None else interval
+
+    latest = None
+    for attempt in range(max(1, attempts)):
+        screenshot, error = take_screenshot(gui_client_url, session_id)
+        if screenshot:
+            latest = screenshot
+        elif error:
+            print(f"结束前刷新截图失败(第 {attempt + 1} 次): {error}")
+        if attempt < attempts - 1:
+            time.sleep(interval)
+    return latest
+
+
+def should_emit_result_image(after_screenshot, final_change_ratio, threshold):
+    """
+    结束图代表用户最终看到的结论，默认必须发送；像素去重只用于中间动作事件。
+    需要省流量时可设置 ALWAYS_SEND_RESULT_IMAGE=0 退回旧的仅变化时带图策略。
+    """
+    if not after_screenshot:
+        return False
+    if os.getenv("ALWAYS_SEND_RESULT_IMAGE", "1") == "1":
+        return True
+    return final_change_ratio is None or final_change_ratio > threshold
+
+
+def should_emit_before_image():
+    """
+    任务开始图是否随 task_started 事件发送。
+    默认不发：用户刚下指令，桌面上就是当前画面，再推一张同样的图只会造成重复刷屏。
+    需要保留"任务前画面"留档的场景可设置 SEND_BEFORE_IMAGE=1。
+    该开关只影响进度事件是否配图，before_img 字段照常记录，不影响前后对比与复盘。
+    """
+    return os.getenv("SEND_BEFORE_IMAGE", "0") == "1"
+
+
+def should_emit_progress_image():
+    """
+    中间动作图是否随 action_feedback 事件发送。
+    默认不发：动作过程改动的往往是聊天窗口里看不到的细节，每个动作都配图会把
+    对话刷成图片流，用户真正关心的只有"最后做完了没有"。
+    需要看逐步过程时设 SEND_PROGRESS_IMAGE=1。
+    该开关只影响推送，画面变化仍会记录，思考与文字反馈照常发送。
+    """
+    return os.getenv("SEND_PROGRESS_IMAGE", "0") == "1"
 
 
 def run_react_loop(
@@ -265,6 +313,7 @@ def run_react_loop(
     )
     last_thought = ""
     last_action = {}
+    screenshot_refreshed = False
 
     if before_screenshot:
         redis_manager.set_before_screenshot(session_id, before_screenshot)
@@ -289,21 +338,9 @@ def run_react_loop(
         current_intent = redis_manager.get_task_intent(session_id) or initial_intent
 
         # 1. 观察：每轮只取一次当前屏幕。
-        try:
-            screenshot_response = requests.post(gui_client_url, json={
-                "action": "screenshot", "coords": [0, 0], "session_id": session_id
-            }, timeout=15)
-            if screenshot_response.status_code == 429:
-                final_result = {"status": "failed", "reason": "当前有其他任务正在执行，请稍后再试"}
-                break
-            screenshot_result = screenshot_response.json()
-        except Exception as exc:
-            final_result = {"status": "failed", "reason": f"请求截图失败: {exc}"}
-            break
-
-        current_screenshot = screenshot_result.get("screenshot")
+        current_screenshot, screenshot_error = take_screenshot(gui_client_url, session_id)
         if not current_screenshot:
-            final_result = {"status": "failed", "reason": f"获取截图失败: {screenshot_result.get('detail', '未知错误')}"}
+            final_result = {"status": "failed", "reason": screenshot_error or "获取截图失败"}
             break
 
         if not before_screenshot:
@@ -312,12 +349,21 @@ def run_react_loop(
             previous_screenshot = current_screenshot
 
         if loop_count == 1 and redis_manager.get_progress_seq(session_id) == 0:
+            # 任务前画面默认只记录不推送：用户刚下指令时桌面就是当前画面，
+            # 再发一张图上屏会和随后的结束图重复。需要留档时设 SEND_BEFORE_IMAGE=1。
+            emit_before_image = should_emit_before_image()
             redis_manager.add_progress(
                 session_id, "task_started",
-                observation="任务已开始，已记录任务前屏幕",
-                image_changed=True, image=before_screenshot,
+                observation=(
+                    "任务已开始，已记录任务前屏幕"
+                    if emit_before_image else
+                    "任务已开始，已记录任务前屏幕（按配置不推送开始图）"
+                ),
+                image_changed=emit_before_image,
+                image=before_screenshot if emit_before_image else None,
                 action_count=executed_action_count,
             )
+            # 无论如何都视为"已发出"的基准：关闭开始图时，靠它让结束图与上一张已发图比较。
             last_emitted_screenshot = before_screenshot
 
         # 上一轮动作在此核对画面；相同画面只发文字，变化时才携带新图。
@@ -325,6 +371,8 @@ def run_react_loop(
             change_ratio = screenshot_change_ratio(previous_screenshot, current_screenshot)
             threshold = float(os.getenv("SCREENSHOT_CHANGE_THRESHOLD", "0.02"))
             image_changed = change_ratio > threshold
+            # 中间图默认不推送：只在用户明确要求查看逐步过程时才配图。
+            send_progress_image = image_changed and should_emit_progress_image()
             action_info = pending_action_feedback["action"]
             observation = (
                 f"动作 {action_info.get('action')} 已提交；画面有明显变化"
@@ -336,12 +384,12 @@ def run_react_loop(
                 thought=pending_action_feedback["thought"],
                 action=action_info,
                 observation=observation,
-                image_changed=image_changed,
-                image=current_screenshot if image_changed else None,
+                image_changed=send_progress_image,
+                image=current_screenshot if send_progress_image else None,
                 change_ratio=change_ratio,
                 action_count=executed_action_count,
             )
-            if image_changed:
+            if send_progress_image:
                 last_emitted_screenshot = current_screenshot
             pending_action_feedback = None
 
@@ -416,6 +464,16 @@ def run_react_loop(
         # 3. 完成前终检；首轮 finish 的截图/观察任务直接返回，不做额外模型调用。
         if action_type == "finish":
             completion_reason = "任务完成"
+            # 决策用的截图可能拍于动作后 1 秒，页面/动画仍在变化（例如首次加载 WebGL 网站）。
+            # 结束前重新取一张当前屏幕，让终检、结果图和结束事件都基于同一张新鲜画面，
+            # 避免出现"文字说已加载完成、图片还是白屏或桌面"的错配。
+            fresh_screenshot = capture_fresh_screenshot(gui_client_url, session_id)
+            screenshot_refreshed = bool(fresh_screenshot)
+            if fresh_screenshot:
+                current_screenshot = fresh_screenshot
+                print("结束前刷新截图: 成功")
+            else:
+                print("结束前刷新截图: 失败，沿用最后一张可用画面")
             has_action_history = any(
                 isinstance(record, dict)
                 and isinstance(record.get("A"), dict)
@@ -446,7 +504,8 @@ def run_react_loop(
                 "status": "success", "reason": completion_reason,
                 "answer": action.get("text") or thought,
                 "attempts": loop_count, "thought": thought,
-                "img": current_screenshot
+                "img": current_screenshot,
+                "screenshot_refreshed": screenshot_refreshed,
             }
             redis_manager.set_task_status(session_id, "success")
             redis_manager.add_history(session_id, thought, action, f"Success: {completion_reason}")
@@ -538,7 +597,7 @@ def run_react_loop(
     if not task_completed and final_result.get("status") == "failed":
         redis_manager.set_task_status(session_id, "failed")
 
-    # 不再为结果额外截图。before_img 固定为任务开始画面，after_img 为最后一张可用画面。
+    # before_img 固定为任务开始画面，after_img 为最后一张可用画面（finish 时已刷新为当前画面）。
     # show_img 仅保留 API 兼容；调用方即使传 false，也不会丢失已经获得的结果图片。
     after_screenshot = current_screenshot or before_screenshot
     final_result.update({
@@ -549,7 +608,8 @@ def run_react_loop(
     })
     final_result.setdefault("attempts", loop_count)
 
-    # 单任务只写一条结束事件。若最后画面已经随任务开始或动作反馈发送，则只发文字结论。
+    # 单任务只写一条结束事件。结束图是用户最终结论，默认必须随结束事件发送；
+    # 像素去重只用于中间动作事件，否则"文字说加载完成、却没有配图"会误导用户。
     final_status = final_result.get("status", "failed")
     terminal_event = {
         "success": "task_finished",
@@ -557,14 +617,16 @@ def run_react_loop(
         "interrupted": "task_interrupted",
         "waiting_for_human": "waiting_for_human",
     }.get(final_status, "task_finished")
+    threshold = float(os.getenv("SCREENSHOT_CHANGE_THRESHOLD", "0.02"))
     final_change_ratio = (
         screenshot_change_ratio(last_emitted_screenshot, after_screenshot)
         if after_screenshot else None
     )
     final_image_changed = bool(
         after_screenshot
-        and final_change_ratio > float(os.getenv("SCREENSHOT_CHANGE_THRESHOLD", "0.02"))
+        and (final_change_ratio is None or final_change_ratio > threshold)
     )
+    emit_result_image = should_emit_result_image(after_screenshot, final_change_ratio, threshold)
     redis_manager.add_progress(
         session_id,
         terminal_event,
@@ -572,7 +634,7 @@ def run_react_loop(
         action=last_action,
         observation=final_result.get("answer") or final_result.get("reason") or "任务已结束",
         image_changed=final_image_changed,
-        image=after_screenshot if final_image_changed else None,
+        image=after_screenshot if emit_result_image else None,
         change_ratio=final_change_ratio,
         action_count=executed_action_count,
     )
