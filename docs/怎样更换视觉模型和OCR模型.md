@@ -30,14 +30,30 @@ VLM_MAX_RETRIES=3
 
 ```env
 VL_IMAGE_COMPRESSION_ENABLED=true
-VL_IMAGE_MAX_SIZE=1024
-VL_IMAGE_QUALITY=85
+VL_IMAGE_MAX_SIZE=768
+VL_IMAGE_QUALITY=75
 VL_IMAGE_HQ_MAX_SIZE=2048
 VL_IMAGE_HQ_QUALITY=92
 VL_IMAGE_MAX_KB=500
 ```
 
-默认连续定位失败后使用高清模式。若 `VL_IMAGE_COMPRESSION_ENABLED=false`，所有请求直接使用原图，高清切换不再产生差异。
+- `VL_IMAGE_COMPRESSION_ENABLED`：压缩总开关，`false` 时所有请求直接使用原图，此时下面五个参数全部失效。这是最容易踩的坑：`VL_IMAGE_MAX_SIZE` 和 `VL_IMAGE_QUALITY` 写得再小，只要开关是 `false` 就不会生效。
+- `VL_IMAGE_MAX_SIZE` / `VL_IMAGE_QUALITY`：常规模式的缩放上限与 JPEG 质量。数值越小请求 token 越少，但小字和小图标的识别率会下降。
+- `VL_IMAGE_HQ_MAX_SIZE` / `VL_IMAGE_HQ_QUALITY`：连续定位失败后切换到的高清模式参数，分辨率与质量都更高，token 消耗约为常规模式的 5 倍。
+- `VL_IMAGE_MAX_KB`：编码后体积上限，超出后以 `quality=30` 重新编码一次。
+
+单个任务的 token 只由当前这一张截图决定，历史截图不会重复计费。以下为 2560×1440 截图改用不同参数的实测参考：
+
+| 配置 | 单张图 token | 相对原图 |
+|---|---|---|
+| 不压缩（原图直传） | ≈2635 | — |
+| 1024 / quality 85 | ≈765 | 降 71% |
+| 768 / quality 75 | ≈425 | 降 84% |
+| 2048 / quality 92（高清模式） | ≈2125 | 降 19% |
+
+768/75 是速度与识别率的平衡点，适合大多数桌面场景。若出现小字号、密集列表或图标点击失败，优先回调到 `896` 或 `1024`，而不是直接关闭压缩。高清模式由 `gui_agent.py` 中 `consecutive_loc_failures >= 2` 触发，即连续两次定位失败后才启用，正常任务不会承担这部分开销。
+
+修改 `.env` 后必须重启 Agent 服务端进程，`gui_vl.py` 在模块导入时读取这些变量，不会热更新。
 
 ## 4. 验证新模型
 

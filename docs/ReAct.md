@@ -1,4 +1,4 @@
-# 单 VLM ReAct 架构
+我# 单 VLM ReAct 架构
 
 当前实现只保留一个模型入口：VLM。没有独立 LLM 意图拆解、OCR 定位、UIA/UIAutomator 查询或元素坐标缓存。
 
@@ -55,9 +55,13 @@ Memory：Redis 写入 Thought、Action 和 Executed 记录
 一个用户指令只启动一次 Agent。前端在等待 `POST /api/run_for_agent` 返回期间，通过 `GET /api/task_progress/{user_id}?after=N` 获取同一任务的进度，下次请求使用上次响应的 `next_seq`，不得通过重复调用 Agent 获取新状态。
 
 - `task_started` 携带任务前截图；`action_feedback` 携带上一步思考、动作和本轮观察。
-- 中间截图先缩小，再计算平均像素差异。变化大于 `SCREENSHOT_CHANGE_THRESHOLD`（默认 `0.02`）时才携带 `img`；相同或基本相同时只发文字。
-- `task_finished`、`task_failed`、`task_interrupted` 和 `waiting_for_human` 是结束事件。结束图代表用户最终结论，默认始终携带 `img`（`ALWAYS_SEND_RESULT_IMAGE=1`）；设为 `0` 时退回"仅画面变化才带图"。
-- 纯截图或纯观察任务只有 `task_started` 和结束事件携带图片；操作任务可展示任务前、任务后及中间变化画面。
+- 中间截图先缩小，再计算平均像素差异。变化大于 `SCREENSHOT_CHANGE_THRESHOLD`（默认 `0.02`）时才视为画面有明显变化；`change_ratio` 始终记录在事件中。
+- 默认只推送结束图，这是刻意的：用户关心的通常是"最后做完了没有"，开始图与每一步过程图会把对话刷成图片流，且开始图与结束图往往完全相同。三个开关分别控制：
+  - `SEND_BEFORE_IMAGE=0`（默认）：`task_started` 只记录任务前截图到 Redis 和 `before_img`，不推送图片；设为 `1` 才随事件发送。
+  - `SEND_PROGRESS_IMAGE=0`（默认）：`action_feedback` 只发思考与文字反馈，即使画面有明显变化也不带 `img`；设为 `1` 才在变化时携带。
+  - `ALWAYS_SEND_RESULT_IMAGE=1`（默认）：结束事件始终携带 `img`；设为 `0` 退回"仅画面变化才带图"。
+- `task_finished`、`task_failed`、`task_interrupted` 和 `waiting_for_human` 是结束事件。`waiting_for_human` 需要用户按当前画面完成扫码或验证，因此同样携带 `img`，不要关闭。
+- 默认配置下，每个任务在聊天窗口只产生一张结束图和文字结论。`before_img`、`after_img` 和每步 `change_ratio` 仍完整保存在结果与 Redis 中，复盘和前端自行渲染不受影响。需要查看完整过程（开始图 + 逐步变化图）时，把 `SEND_BEFORE_IMAGE` 与 `SEND_PROGRESS_IMAGE` 同时设为 `1`。
 - 人在回路继续时保留原任务前截图和进度序号。新任务重置进度；`/end` 清理进度。
 
 ## 5. Redis 状态
