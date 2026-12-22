@@ -86,9 +86,12 @@ class RedisContextManager:
         return record
 
     def get_task_progress(self, session_id, after=0):
-        records = self.redis_client.lrange(f"task:{session_id}:progress", 0, -1)
+        """seq 从 1 连续自增并按序 rpush，列表下标与 seq-1 一一对应，
+        直接从 after 下标开始切片，避免每次轮询都反序列化历史事件（含 base64 图片）。"""
+        start = max(0, int(after))
+        records = self.redis_client.lrange(f"task:{session_id}:progress", start, -1)
         events = [json.loads(record) for record in records]
-        return [event for event in events if event.get("seq", 0) > after]
+        return [event for event in events if event.get("seq", 0) > start]
 
     def get_last_progress_screenshot(self, session_id):
         """人在回路或任务接管后，找到此前最后一张已发送图片，避免结束事件重复发图。"""

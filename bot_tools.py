@@ -65,12 +65,19 @@ def _render_progress_event(config, event):
     return f"--- 进度 {seq} ({event_name}) ---\n" + "\n".join(lines)
 
 
-def _poll_task_progress(config, user_id, gui_server_url, after=0, timeline=None):
-    """只读取 after 之后的事件；返回新的游标，调用方下次必须继续传该游标。"""
+def _poll_task_progress(config, user_id, gui_server_url, after=0, timeline=None, state=None):
+    """只读取 after 之后的事件；返回新的游标，调用方下次必须继续传该游标。
+
+    state 回传轮询控制信息：seen_running 记录本轮是否观察到 running，
+    terminal 标记服务端已到达终态（done=true），调用方据此结束空轮询。
+    必须见过 running 才认终态，避免上一轮残留的 success/failed 让本次轮询提前收工。
+    """
     import requests
 
     if not user_id:
         return after
+    if state is None:
+        state = {}
     try:
         response = requests.get(
             _get_task_progress_url(gui_server_url, user_id),
@@ -82,6 +89,11 @@ def _poll_task_progress(config, user_id, gui_server_url, after=0, timeline=None)
             rendered = _render_progress_event(config, event)
             if rendered and timeline is not None:
                 timeline.append(rendered)
+        status = str(progress.get("status") or "")
+        if status == "running":
+            state["seen_running"] = True
+        elif progress.get("done") and state.get("seen_running"):
+            state["terminal"] = True
         return max(after, int(progress.get("next_seq") or after))
     except requests.exceptions.RequestException as exc:
         # 进度轮询失败不启动新任务，也不中断正在执行的原始 POST 请求。
@@ -122,11 +134,20 @@ def _post_agent_task(config, payload, gui_server_url):
 
     timeline = []
     next_seq = 0
-    while not request_done.wait(timeout=GUI_POLL_INTERVAL):
-        next_seq = _poll_task_progress(config, user_id, gui_server_url, after=next_seq, timeline=timeline)
+    poll_state = {}
+    while not poll_state.get("terminal") and not request_done.wait(timeout=GUI_POLL_INTERVAL):
+        next_seq = _poll_task_progress(
+            config, user_id, gui_server_url,
+            after=next_seq, timeline=timeline, state=poll_state,
+        )
 
     # POST 返回前结束事件已经写入 Redis，最后再 drain 一次，防止最后一批事件尚未消费。
-    next_seq = _poll_task_progress(config, user_id, gui_server_url, after=next_seq, timeline=timeline)
+    # 已收到终态说明事件流不会再新增，跳过这次补拉。
+    if not poll_state.get("terminal"):
+        next_seq = _poll_task_progress(
+            config, user_id, gui_server_url,
+            after=next_seq, timeline=timeline,
+        )
     request_thread.join()
 
     return result_holder.get("result", "未获得任务结果"), timeline
@@ -160,6 +181,18 @@ def _summarize_agent_result(config, result, timeline):
         response += f"**原因**：{result.get('reason')}\n"
     response += f"**坐标**：{result.get('coords')}\n"
     response += f"**ReAct轮次**：{result.get('attempts')}\n"
+
+    has_image = any(
+        isinstance(result.get(key), str) and result.get(key).strip()
+        for key in GUI_SERVER_IMAGE_KEYS
+    )
+    if has_image:
+        # 一次任务只推一张结束图：明确告知上层图片已发出，避免它为描述同一画面再次调用本工具。
+        response += (
+            "**图片说明**：本次屏幕截图已经直接发送给用户（上文的文字不含图片数据）。"
+            "需要向用户说明画面内容时，请直接引用上面的**结果描述**；"
+            "不要为了描述同一画面或再取一张图而重复调用本工具，否则用户会收到重复的图片。\n"
+        )
 
     img = result.get("img")
     if isinstance(img, str) and img.strip() and not timeline:
@@ -279,6 +312,7 @@ def gui_trask_invoke(intent:str, config: RunnableConfig, history:dict=None, gui_
         操作结果提示(dict)
     Notice：
         - **除非用户明确要求，使用 GUI 操作 PC 屏幕或手机屏幕前，必须征求用户同意，严禁擅自行动**
+        - **一次用户请求只调用本工具一次**：需要“截屏并说明”时把要求写进同一个 intent（如“截屏并说明当前屏幕在显示什么”）；每次调用都会向用户推送一张结束图，为描述同一画面重复调用会发出重复图片
         - 凡是对界面的描述，请简单扼要，如实返回子代理和工具返回的内容，**请不要索取更详细描述**
         - GUI Agent 执行时，如果不是补充、更改、修正已发出指令，请提示用户耐心等待返回结果
         - 输入网址时，请告诉 GUI Agent 省略 `http://` 或 `https://`，直接输入域名（如 `www.baidu.com`）
@@ -330,6 +364,7 @@ def gui_trask_invoke_android(intent:str, config: RunnableConfig, history:dict=No
     Returns:
         操作结果提示(dict)
     Notice：
+        - **一次用户请求只调用本工具一次**：需要“截屏并说明”时把要求写进同一个 intent（如“截屏并说明手机屏幕在显示什么”）；每次调用都会向用户推送一张结束图，为描述同一画面重复调用会发出重复图片
         - 凡是对界面的描述，请简单扼要，如实返回子代理和工具返回的内容，**请不要索取更详细描述**
         - GUI Agent 执行时，如果不是补充、更改、修正已发出指令，请提示用户耐心等待返回结果
         - 输入网址时，请告诉 GUI Agent 省略 `http://` 或 `https://`，直接输入域名（如 `www.baidu.com`）
