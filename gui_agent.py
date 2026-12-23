@@ -20,6 +20,41 @@ load_dotenv()
 
 gui_client_url = os.getenv("GUI_CLIENT_URL")
 
+
+_SCREENSHOT_ONLY_RE = re.compile(
+    r"^(?:请|麻烦|帮我|给我|现在|立即|直接)*"
+    r"(?:截取|截图|截屏|截个屏|截个图|拍下|拍摄|抓取|获取)(?:一下|一张)?"
+    r"(?:(?:当前|现在)?(?:整个|全部|完整|全屏)?(?:屏幕|桌面|显示器|画面)(?:的)?"
+    r"(?:截图|截屏|图片|图像|画面)?)?"
+    r"(?:并)?(?:返回|发送|发给|给我|上传)?(?:图片|截图|图像|画面)?$"
+)
+
+
+def is_screenshot_only_request(intent):
+    """仅识别明确的取图并返回请求，避免把后续操作或图像理解任务短路。"""
+    if not isinstance(intent, str):
+        return False
+    normalized = re.sub(r"[\s，。！？!?、,.；;：:~～]+", "", intent).lower()
+    if not normalized:
+        return False
+    extra_work_markers = (
+        "然后", "之后", "接着", "点击", "打开", "关闭", "输入",
+        "按键", "滚动", "滑动", "启动", "搜索", "描述", "观察",
+        "识别", "分析", "告诉我", "什么", "读取", "介绍", "说明",
+        "总结", "解释", "判断", "是否", "有没有", "怎么", "如何",
+        "为什么", "教程", "不要", "不用", "别截",
+    )
+    if any(marker in normalized for marker in extra_work_markers):
+        return False
+    if _SCREENSHOT_ONLY_RE.fullmatch(normalized):
+        return True
+
+    # 兼容“把当前屏幕截图发给我”等宾语前置说法。仅接受短而明确的
+    # 取图＋返回组合；额外操作和图像理解意图已在上面排除。
+    has_capture = re.search(r"截取|截图|截屏|截个屏|截个图|拍下|拍摄|抓取", normalized)
+    has_return = re.search(r"返回|发送|发给|发给我|给我|上传|发过来", normalized)
+    return bool(has_capture and has_return and len(normalized) <= 40)
+
 # 从模型响应中提取并解析JSON
 def parse_json_response(response_text):
     """辅助函数：从模型响应中提取并解析JSON，处理常见的转义问题"""
@@ -394,6 +429,27 @@ def run_react_loop(
             pending_action_feedback = None
 
         previous_screenshot = current_screenshot
+
+        # 纯截图在客户端返回图片时即已完成，无需再让 VLM 对同一图片决策 finish。
+        # 只短路明确的全句匹配；带操作、描述或分析要求的请求仍进入正常 ReAct。
+        if loop_count == 1 and is_screenshot_only_request(current_intent):
+            thought = "当前截图就是用户要求的结果，无需模型决策或设备动作。"
+            action = {"action": "finish", "text": "已截取当前屏幕。"}
+            last_thought = thought
+            last_action = action
+            task_completed = True
+            final_result = {
+                "status": "success", "reason": "已获取当前屏幕截图",
+                "answer": action["text"], "attempts": loop_count,
+                "thought": thought, "img": current_screenshot,
+                "screenshot_refreshed": False,
+            }
+            redis_manager.set_task_status(session_id, "success")
+            redis_manager.add_history(session_id, thought, action, "Success: 已获取当前屏幕截图")
+            print()
+            print("检测到纯截图请求，直接返回当前截图，不调用 VLM。")
+            break
+
         agent_history = redis_manager.get_history(session_id)
         use_hq = consecutive_loc_failures >= 2
         model_image = compress_screenshot_base64(current_screenshot, high_quality=use_hq)
