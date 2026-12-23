@@ -35,6 +35,17 @@ def is_screenshot_only_request(intent):
     if not isinstance(intent, str):
         return False
     normalized = re.sub(r"[\s，。！？!?、,.；;：:~～]+", "", intent).lower()
+
+    # “不要描述/无需分析”是在禁止额外输出，不是在请求图像理解。
+    # 先移除这类限制；真正的“不要截图”不在剥离范围内，仍会被拦截。
+    normalized = re.sub(
+        r"[（(](?:不要|不用|无需|禁止|别)(?:描述|分析|识别|解释|说明|总结|读取|告诉我|图片|图像|截图|画面|内容|文字|或|并|与|和)+[）)]",
+        "", normalized,
+    )
+    normalized = re.sub(
+        r"(?:不要|不用|无需|禁止|别|不)(?:描述|分析|识别|解释|说明|总结|读取|告诉我)(?:描述|分析|识别|解释|说明|总结|读取|告诉我|图片|图像|截图|画面|内容|文字|或|并|与|和)*",
+        "", normalized,
+    )
     if not normalized:
         return False
     extra_work_markers = (
